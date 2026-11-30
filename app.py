@@ -1,11 +1,8 @@
 import os
-import re
 import json
-import time
-import threading
 import urllib.parse
 import requests
-from flask import Flask, render_template, request, Response, stream_with_context
+from flask import Flask, render_template, request, Response
 
 app = Flask(__name__)
 
@@ -74,21 +71,19 @@ def chat_stream():
     # ---------------------------------------------------------
     if selected_model == "image-gen":
         def generate_image():
-            yield "data: [STATUS: Creating artwork...] 🎨\n\n"
+            # The URL itself returns instantly; Pollinations generates the image
+            # when the browser actually requests it. So we just hand the URL to
+            # the front end, which shows its own progress animation while the
+            # image is loading and builds the final card once it's ready.
             try:
                 encoded_prompt = urllib.parse.quote(last_user_message)
                 active_key = get_valid_token()
-                
+
                 image_url = f"https://gen.pollinations.ai/image/{encoded_prompt}?model=flux&width=1024&height=1024"
                 if active_key:
                     image_url += f"&key={active_key}"
 
-                # Compact card using the front-end's .img-card / .img-dl classes,
-                # with the same premium outline download icon used across the UI.
-                download_icon = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11"/><path d="M6.5 9.5 12 15l5.5-5.5"/><path d="M5 20h14"/></svg>'
-                img_html = f'''<div class="img-card"><button class="img-dl" onclick="downloadImageDirect('{image_url}')">{download_icon}</button><img src="{image_url}" alt="Generated Image" onclick="openImageModal('{image_url}')" /></div>'''
-                
-                yield f"data: {json.dumps({'token': img_html})}\n\n"
+                yield f"data: {json.dumps({'image_url': image_url})}\n\n"
 
             except Exception as e:
                 yield f"data: {json.dumps({'error': str(e)})}\n\n"
@@ -170,75 +165,6 @@ def chat_stream():
                 yield f"data: {json.dumps({'error': str(e)})}\n\n"
 
         return Response(generate_pollinations(), mimetype='text/event-stream', headers=get_stream_headers())
-
-
-# =========================================================
-# ❤️ HEALTH + KEEP-ALIVE
-# Render's free plan puts a web service to sleep after ~15 minutes without
-# incoming web traffic, and that also stops the WhatsApp bot (linked devices
-# included). A tiny self-ping every 8 minutes keeps it awake.
-# Turn off with ASADMD_KEEPALIVE=0.
-# =========================================================
-@app.route('/health')
-def health():
-    return "ok", 200
-
-def _keepalive_loop(url):
-    time.sleep(60)
-    while True:
-        try:
-            requests.get(url + "/health", timeout=20)
-        except Exception as e:
-            print(f"[keepalive] ping failed: {e}")
-        time.sleep(480)
-
-_ka_url = (os.environ.get("ASADMD_PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
-if _ka_url and os.environ.get("ASADMD_KEEPALIVE", "1") != "0":
-    threading.Thread(target=_keepalive_loop, args=(_ka_url,), daemon=True).start()
-    print(f"[keepalive] pinging {_ka_url}/health every 8 minutes")
-
-# =========================================================
-# 📦 BACKUP DOWNLOADS
-# The WhatsApp bot (Node) builds the zip and listens only on 127.0.0.1.
-# These routes just forward /backup/<token> to it, so the bot needs no public port.
-# =========================================================
-BACKUP_PORT = int(os.environ.get("ASADMD_BACKUP_PORT", "10001"))
-BACKUP_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
-_PASS_HEADERS = {"content-type", "content-disposition", "cache-control",
-                 "x-robots-tag", "x-content-type-options", "retry-after"}
-
-def _proxy_backup(token, suffix=""):
-    if not BACKUP_TOKEN_RE.match(token):
-        return Response("Link not valid.", status=404, mimetype="text/plain")
-    try:
-        upstream = requests.get(
-            f"http://127.0.0.1:{BACKUP_PORT}/backup/{token}{suffix}",
-            stream=True,
-            timeout=(5, 120),
-            headers={"X-Forwarded-For": request.headers.get("X-Forwarded-For", request.remote_addr or "")},
-        )
-    except requests.RequestException:
-        return Response("The backup service is starting. Please try again in a minute.",
-                        status=503, mimetype="text/plain", headers={"Retry-After": "20"})
-
-    def body():
-        try:
-            for chunk in upstream.iter_content(chunk_size=65536):
-                if chunk:
-                    yield chunk
-        finally:
-            upstream.close()
-
-    headers = {k: v for k, v in upstream.headers.items() if k.lower() in _PASS_HEADERS}
-    return Response(stream_with_context(body()), status=upstream.status_code, headers=headers)
-
-@app.route('/backup/<token>')
-def backup_page(token):
-    return _proxy_backup(token)
-
-@app.route('/backup/<token>/download')
-def backup_download(token):
-    return _proxy_backup(token, "/download")
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 10000))
