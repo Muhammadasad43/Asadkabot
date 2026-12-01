@@ -241,8 +241,9 @@ async function ensureSchema() {
 async function ensureSettings() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS asadmd_settings (
-      key   TEXT PRIMARY KEY,
-      value TEXT NOT NULL
+      key        TEXT PRIMARY KEY,
+      value      TEXT NOT NULL,
+      updated_at BIGINT NOT NULL DEFAULT 0
     )
   `)
 }

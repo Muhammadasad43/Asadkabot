@@ -11,7 +11,5 @@ services:
       - key: GROQ_API_KEY
         sync: false
       # Asad MD bot
-      - key: DATABASE_URL
-        sync: false
       - key: ASADMD_PHONE_NUMBER
         sync: false
