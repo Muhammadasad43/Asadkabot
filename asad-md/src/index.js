@@ -379,10 +379,31 @@ async function start() {
         process.exit(1);
       }
 
+      // restartRequired is a normal step right after pairing, not a failure — don't count it.
+      if (statusCode !== DisconnectReason.restartRequired) reconnectAttempts += 1;
+
+      // Some failures (e.g. code 405 "Connection Failure") never send an explicit
+      // logged-out signal, they just loop forever. After enough failed attempts in a
+      // row, treat the session as unrecoverable, wipe it, and request a fresh pairing
+      // code automatically rather than looping forever.
+      const REPEATED_FAILURE_LIMIT = 6;
+      if (statusCode !== DisconnectReason.restartRequired && reconnectAttempts >= REPEATED_FAILURE_LIMIT) {
+        console.log(`\n[Asad MD] ${reconnectAttempts} reconnect attempts failed in a row (code ${statusCode ?? 'unknown'}: ${lastDisconnect?.error?.message || 'unknown'}).`);
+        console.log('[Asad MD] Clearing the session and requesting a fresh pairing code as a last resort...');
+        clearAuth().catch((e) => console.log('[Asad MD] Could not fully clear the old session:', e?.message || e));
+        phoneNumber = null;
+        reconnectAttempts = 0;
+        setTimeout(() => {
+          start().catch((e) => {
+            console.error('[Asad MD] Restart failed:', e);
+            process.exit(1);
+          });
+        }, 2000);
+        return;
+      }
+
       const delay =
-        statusCode === DisconnectReason.restartRequired
-          ? 500
-          : Math.min(3000 * ++reconnectAttempts, 30000);
+        statusCode === DisconnectReason.restartRequired ? 500 : Math.min(3000 * reconnectAttempts, 30000);
       console.log(`[Asad MD] Connection closed (code ${statusCode ?? 'unknown'}). Reconnecting in ${Math.round((delay / 1000) * 10) / 10}s...`);
       setTimeout(() => {
         start().catch((e) => {
