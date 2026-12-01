@@ -32,6 +32,7 @@ import { usePgAuthState, closePgAuth } from './auth-store.js';
 import { startLinkedDevices, setMainSock } from './devices.js';
 import { loadSettings, toCanonical } from './settings.js';
 import { backupRouter, BACKUP_PORT } from './backup.js';
+import { getLiveWaVersion } from './wa-version.js';
 
 // The command prefix is configurable (+ChangePrefix) and lives in settings.js.
 // toCanonical() turns "<prefix>Command" into "+Command" so commands.js stays unchanged.
@@ -296,12 +297,7 @@ async function start() {
     }
   }
 
-  let version;
-  try {
-    ({ version } = await fetchLatestBaileysVersion());
-  } catch {
-    console.log('[Asad MD] Could not fetch the latest WhatsApp Web version, using the library default.');
-  }
+  const version = await getLiveWaVersion();
 
   const sock = makeWASocket({
     ...(version ? { version } : {}),

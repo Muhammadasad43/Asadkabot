@@ -25,6 +25,7 @@ import makeWASocket, {
   proto,
 } from '@whiskeysockets/baileys'
 import { pool } from './store.js'
+import { getLiveWaVersion } from './wa-version.js'
 import { normalizePhone, formatPkt } from './schedule.js'
 import { downloadVoice, downloadViewOnce, labelMedia, unwrapMessage, viewOnceExtension } from './media.js'
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
@@ -400,17 +401,8 @@ export function setMainSock(s) {
   mainSock = s
 }
 
-let waVersionCache = null
 async function getWaVersion() {
-  if (waVersionCache) return waVersionCache
-  try {
-    const r = await Promise.race([
-      fetchLatestBaileysVersion(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 8000)),
-    ])
-    waVersionCache = r.version
-  } catch { /* use library default */ }
-  return waVersionCache
+  return getLiveWaVersion()
 }
 
 async function notifyAdmin(session, text) {
