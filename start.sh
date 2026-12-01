@@ -17,8 +17,8 @@ rm -f "$STOP_FILE" "$PID_FILE"
     wait $!
     code=$?
     [ -f "$STOP_FILE" ] && break
-    echo "[start.sh] Asad MD exited (code $code), restarting in 30s"
-    sleep 30
+    echo "[start.sh] Asad MD exited (code $code), restarting in 5s"
+    sleep 5
   done
 ) &
 BOT_LOOP=$!

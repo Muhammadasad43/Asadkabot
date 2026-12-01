@@ -9,6 +9,7 @@
 //   ASADMD_PHONE_NUMBER   required on headless hosts; optional on Termux (interactive)
 //   PORT           optional — health endpoint port (defaults to 10000)
 
+import './quiet.js'; // must stay first: hides Baileys' raw JSON log noise
 import fs from 'node:fs';
 import { startScheduler, setSchedulerOnline } from './schedule.js';
 import path from 'node:path';
@@ -27,7 +28,7 @@ import makeWASocket, {
   proto,
 } from '@whiskeysockets/baileys';
 
-import './store.js'; // side effect: creates schema on first import
+import { warmDb } from './store.js'; // also creates the pool on first import
 import { usePgAuthState, closePgAuth } from './auth-store.js';
 import { startLinkedDevices, setMainSock } from './devices.js';
 import { loadSettings, toCanonical } from './settings.js';
@@ -36,8 +37,11 @@ import { getLiveWaVersion } from './wa-version.js';
 
 // The command prefix is configurable (+ChangePrefix) and lives in settings.js.
 // toCanonical() turns "<prefix>Command" into "+Command" so commands.js stays unchanged.
-const MAX_COMMAND_AGE_SECONDS = 120;
-const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
+// Commands sent while the bot was restarting still run if they are fresh enough.
+const MAX_COMMAND_AGE_SECONDS = 300;
+// Baileys' own logger stays silent (its decrypt/retry messages are harmless noise).
+// Use ASADMD_LOG_LEVEL=debug only when debugging; the generic LOG_LEVEL is ignored.
+const logger = pino({ level: process.env.ASADMD_LOG_LEVEL || 'silent' });
 
 // Local cache directory — mirrors auth state to disk so a Neon hiccup
 // does not force a re-pair. Not authoritative; Postgres is the source
@@ -275,15 +279,20 @@ function startHealthServer() {
 // ---------- main ----------
 
 let currentSock = null;
+let archiveQueue = Promise.resolve();
 
 let settingsLoaded = false;
 
 async function start() {
+  // Settings, auth state and the WhatsApp version are independent: load them together
+  // instead of one after another (this was the main reason the bot felt slow to start).
+  const versionPromise = getLiveWaVersion();
+  let settingsPromise = Promise.resolve();
   if (!settingsLoaded) {
     settingsLoaded = true;
-    await loadSettings();
+    settingsPromise = loadSettings();
   }
-  const { state, saveCreds, clearAuth } = await useCachedPgAuthState();
+  const [{ state, saveCreds, clearAuth }] = await Promise.all([useCachedPgAuthState(), settingsPromise]);
 
   if (!state.creds.registered && !phoneNumber) {
     if (process.env.ASADMD_PHONE_NUMBER) {
@@ -297,7 +306,7 @@ async function start() {
     }
   }
 
-  const version = await getLiveWaVersion();
+  const version = await versionPromise;
 
   const sock = makeWASocket({
     ...(version ? { version } : {}),
@@ -352,19 +361,6 @@ async function start() {
       setSchedulerOnline(false);
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       console.log('[Asad MD] close reason:', lastDisconnect?.error?.message);
-      {
-        // Verbose debugger: print everything Baileys/WhatsApp actually sent back,
-        // so an unclear error (like generic "Connection Failure") can be diagnosed
-        // instead of guessing. Safe to remove later by deleting this block.
-        const err = lastDisconnect?.error;
-        const payload = err?.output?.payload;
-        const data = err?.data;
-        console.log('[debug] statusCode:', err?.output?.statusCode, '| name:', err?.name);
-        if (payload) console.log('[debug] payload:', JSON.stringify(payload));
-        if (data !== undefined) console.log('[debug] data:', JSON.stringify(data));
-        if (err?.stack) console.log('[debug] stack (first 3 lines):', err.stack.split('\n').slice(0, 3).join(' | '));
-      }
-
       if (statusCode === DisconnectReason.loggedOut) {
         console.log('\n[Asad MD] Logged out from WhatsApp (e.g. removed from Linked Devices).');
         console.log('[Asad MD] Clearing the old session automatically and requesting a fresh pairing code...');
@@ -403,7 +399,7 @@ async function start() {
       }
 
       const delay =
-        statusCode === DisconnectReason.restartRequired ? 500 : Math.min(3000 * reconnectAttempts, 60000);
+        statusCode === DisconnectReason.restartRequired ? 500 : Math.min(2000 * reconnectAttempts, 20000);
       console.log(`[Asad MD] Connection closed (code ${statusCode ?? 'unknown'}). Reconnecting in ${Math.round((delay / 1000) * 10) / 10}s...`);
       setTimeout(() => {
         start().catch((e) => {
@@ -415,11 +411,19 @@ async function start() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    await callModule('handlers', 'handleUpsert', sock, messages, type);
-    if (type !== 'notify') return;
-    for (const m of messages) {
-      await maybeRunCommand(sock, m);
+    // 1) Commands FIRST and immediately — they must never wait for archiving
+    //    (database writes, voice-note downloads, ...). 'append' is allowed too: right after a
+    //    reconnect WhatsApp can deliver your latest messages that way. maybeRunCommand only
+    //    accepts messages from my own account that are fresh and not seen before.
+    if (type === 'notify' || type === 'append') {
+      for (const m of messages) {
+        maybeRunCommand(sock, m).catch((e) => console.log(`[command] error: ${e?.message || e}`));
+      }
     }
+    // 2) Archiving runs in its own queue in the background, one batch at a time.
+    archiveQueue = archiveQueue
+      .then(() => callModule('handlers', 'handleUpsert', sock, messages, type))
+      .catch((e) => console.log(`[archive] error: ${e?.message || e}`));
   });
 
   sock.ev.on('call', async (calls) => {
@@ -438,10 +442,23 @@ process.on('SIGINT', async () => {
 });
 
 process.on('unhandledRejection', (e) => {
-  console.error('[Asad MD] Unhandled rejection:', e);
+  console.error('[Asad MD] Unhandled rejection:', e?.message || e);
+});
+
+// A dropped Neon connection or a stray socket error must never kill the bot
+// (a crash means a restart delay and unanswered commands).
+process.on('uncaughtException', (e) => {
+  console.error('[Asad MD] Uncaught exception (kept running):', e?.message || e);
+});
+
+process.on('SIGTERM', async () => {
+  console.log('[Asad MD] SIGTERM — shutting down.');
+  try { await closePgAuth(); } catch { /* non-fatal */ }
+  process.exit(0);
 });
 
 startHealthServer();
+warmDb();
 startScheduler(() => currentSock);
 start().catch((e) => {
   console.error('[Asad MD] Fatal error while starting:', e);

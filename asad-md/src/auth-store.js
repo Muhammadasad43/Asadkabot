@@ -17,25 +17,14 @@
 //
 // The DATABASE_URL environment variable must be set.
 
-import pg from 'pg'
 import { initAuthCreds, proto } from '@whiskeysockets/baileys'
 
-const { Pool } = pg
-
-let pool = null
+// Share the single pool from store.js (one set of Neon connections, with the
+// error handler and retry already attached there).
+import { pool as sharedPool } from './store.js'
 
 function getPool() {
-  if (pool) return pool
-  if (!process.env.DATABASE_URL) {
-    throw new Error('DATABASE_URL env var is required for Postgres auth state')
-  }
-  pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false },
-    max: 5,
-    idleTimeoutMillis: 30_000,
-  })
-  return pool
+  return sharedPool
 }
 
 let schemaReady = false
@@ -159,7 +148,7 @@ export async function usePgAuthState() {
         for (let i = 0; i < upsertKeys.length; i += CHUNK) {
           await p.query(
             `INSERT INTO asadmd_auth (key, value, updated_at)
-             SELECT t.k, t.v::jsonb, $3 FROM unnest($1::text[], $2::text[]) AS t(k, v)
+             SELECT t.k, t.v::jsonb, $3::bigint FROM unnest($1::text[], $2::text[]) AS t(k, v)
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
             [upsertKeys.slice(i, i + CHUNK), upsertVals.slice(i, i + CHUNK), Date.now()]
           )
@@ -181,9 +170,5 @@ export async function usePgAuthState() {
 }
 
 export async function closePgAuth() {
-  if (pool) {
-    await pool.end()
-    pool = null
-    schemaReady = false
-  }
+  try { await sharedPool.end() } catch { /* already closed */ }
 }

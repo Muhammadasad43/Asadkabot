@@ -15,9 +15,37 @@ if (!process.env.DATABASE_URL) {
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
-  max: 10,
-  idleTimeoutMillis: 30_000,
+  max: 8,
+  idleTimeoutMillis: 20_000,
+  connectionTimeoutMillis: 15_000, // Neon can take a few seconds to wake up
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10_000,
 })
+
+// IMPORTANT: Neon closes idle connections (and suspends the database). Without an
+// 'error' listener, that kills the whole Node process with an uncaught exception.
+pool.on('error', (e) => {
+  console.log(`[db] idle connection dropped (ignored): ${e?.message || e}`)
+})
+
+// One automatic retry for "connection went away" type errors, so the first command
+// after Neon wakes up (or after a redeploy) does not silently fail.
+const TRANSIENT = /terminat|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|timeout|Connection|57P0[1-3]|08\d\d\d/i
+const rawQuery = pool.query.bind(pool)
+pool.query = async (...args) => {
+  try {
+    return await rawQuery(...args)
+  } catch (e) {
+    if (!TRANSIENT.test(`${e?.code || ''} ${e?.message || ''}`)) throw e
+    await new Promise((r) => setTimeout(r, 700))
+    return rawQuery(...args)
+  }
+}
+
+// Wake the database up in the background at boot so the first real query is fast.
+export function warmDb() {
+  return pool.query('SELECT 1').catch((e) => console.log(`[db] warm-up failed: ${e?.message || e}`))
+}
 
 const TYPES = new Set(['text', 'voice', 'photo', 'video', 'sticker', 'gif', 'viewonce', 'other', 'call'])
 

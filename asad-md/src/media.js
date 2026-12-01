@@ -36,7 +36,7 @@ import pino from 'pino'
 import { downloadMediaMessage } from '@whiskeysockets/baileys'
 
 // Keep 'debug' on until view-once is confirmed working, then flip to 'silent'
-const logger = pino({ level: 'debug' })
+const logger = pino({ level: 'silent' })
 
 // ─── unwrapMessage ──────────────────────────────────────────────────────
 // Returns { inner, viewOnce, wrapperType }:

@@ -15,7 +15,7 @@ let cached = null
 export async function getLiveWaVersion() {
   if (cached) return cached
   try {
-    const r = await withTimeout(fetchLatestWaWebVersion(), 10000)
+    const r = await withTimeout(fetchLatestWaWebVersion(), 5000)
     if (r?.isLatest && Array.isArray(r.version)) {
       cached = r.version
       console.log(`[wa-version] live WhatsApp Web version: ${cached.join('.')}`)
@@ -25,7 +25,7 @@ export async function getLiveWaVersion() {
     console.log(`[wa-version] live lookup failed: ${e?.message || e}`)
   }
   try {
-    const r = await withTimeout(fetchLatestBaileysVersion(), 8000)
+    const r = await withTimeout(fetchLatestBaileysVersion(), 4000)
     if (Array.isArray(r?.version)) {
       cached = r.version
       console.log(`[wa-version] fallback (Baileys repo) version: ${cached.join('.')}`)

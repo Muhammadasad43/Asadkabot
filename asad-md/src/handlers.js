@@ -229,7 +229,7 @@ export async function handleUpsert(sock, messages, type) {
         const targetId = proto.key?.id
         if (targetId) {
           const rec = await store.markDeleted(targetId)
-          console.log(`[revoke] (via upsert) ${targetId} ${rec ? 'kept' : 'missed'}`)
+          if (rec) console.log(`[revoke] (via upsert) ${targetId} kept`)
         }
         continue
       }
@@ -350,7 +350,6 @@ export async function handleRevoke(sock, updates) {
       if (id) {
         const rec = await store.markDeleted(id)
         if (rec) console.log(`[revoke] message ${id} deleted — archived copy kept`)
-        else console.log(`[revoke] missed deletion for ${id} — not in archive`)
         continue
       }
 
