@@ -1,6 +1,6 @@
 // src/auth-store.js
 //
-// A local-database-backed auth state for Baileys 7 (embedded Postgres, see db.js).
+// A Neon-Postgres-backed auth state for Baileys 7.
 //
 // Baileys normally stores its credentials in ./auth/*.json files via
 // useMultiFileAuthState(). On a cloud host (Render, Fly, etc.) the
@@ -12,14 +12,31 @@
 //
 // state = { creds, keys: { get(type, ids), set(data) } }
 //
-// All state is stored as JSON blobs in a single local table:
+// All state is stored as JSON blobs in a single Neon table:
 //   asadmd_auth(key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at BIGINT)
 //
+// The DATABASE_URL environment variable must be set.
 
+import pg from 'pg'
 import { initAuthCreds, proto } from '@whiskeysockets/baileys'
-import { pool, closeDb } from './db.js'
 
-const getPool = () => pool
+const { Pool } = pg
+
+let pool = null
+
+function getPool() {
+  if (pool) return pool
+  if (!process.env.DATABASE_URL) {
+    throw new Error('DATABASE_URL env var is required for Postgres auth state')
+  }
+  pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false },
+    max: 5,
+    idleTimeoutMillis: 30_000,
+  })
+  return pool
+}
 
 let schemaReady = false
 async function ensureSchema() {
@@ -138,14 +155,13 @@ export async function usePgAuthState() {
         if (deleteKeys.length) {
           await p.query('DELETE FROM asadmd_auth WHERE key = ANY($1::text[])', [deleteKeys])
         }
-        if (upsertKeys.length) {
-          const now = Date.now()
-          await p.batch(
-            upsertKeys.map((k, i) => ({
-              text: `INSERT INTO asadmd_auth (key, value, updated_at) VALUES ($1, $2, $3)
-                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-              params: [k, upsertVals[i], now],
-            }))
+        const CHUNK = 300
+        for (let i = 0; i < upsertKeys.length; i += CHUNK) {
+          await p.query(
+            `INSERT INTO asadmd_auth (key, value, updated_at)
+             SELECT t.k, t.v::jsonb, $3 FROM unnest($1::text[], $2::text[]) AS t(k, v)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+            [upsertKeys.slice(i, i + CHUNK), upsertVals.slice(i, i + CHUNK), Date.now()]
           )
         }
       },
@@ -165,5 +181,9 @@ export async function usePgAuthState() {
 }
 
 export async function closePgAuth() {
-  await closeDb()
+  if (pool) {
+    await pool.end()
+    pool = null
+    schemaReady = false
+  }
 }

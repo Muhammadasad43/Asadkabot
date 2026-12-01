@@ -1,9 +1,23 @@
-// src/store.js — local embedded Postgres (PGlite) version
+// src/store.js — Neon Postgres version
 //
-// Same public API as before; the database now lives on local disk (see db.js).
-// Schema auto-creates on first import. No DATABASE_URL needed.
+// Same public API as the SQLite version, but backed by Postgres.
+// Schema auto-creates on first import.
+// Requires DATABASE_URL in the environment.
 
-import { pool } from './db.js'
+import pg from 'pg'
+const { Pool } = pg
+
+if (!process.env.DATABASE_URL) {
+  console.error('[store] DATABASE_URL env var is required')
+  process.exit(1)
+}
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  max: 10,
+  idleTimeoutMillis: 30_000,
+})
 
 const TYPES = new Set(['text', 'voice', 'photo', 'video', 'sticker', 'gif', 'viewonce', 'other', 'call'])
 

@@ -1,11 +1,11 @@
 // src/index.js
 // Asad MD entry point: pairing-code login, reconnect logic, event wiring.
 //
-// Auth state lives in the local embedded database (src/db.js + src/auth-store.js)
-// with a local disk cache in ./auth-cache/ as a second copy.
+// Auth state lives in Postgres (src/auth-store.js) with a local disk
+// cache in ./auth-cache/ so short Neon outages do not force a re-pair.
 //
 // Env vars:
-//   ASADMD_DATA_DIR  optional — folder for the local database (default ./data)
+//   DATABASE_URL   required — Neon Postgres connection string
 //   ASADMD_PHONE_NUMBER   required on headless hosts; optional on Termux (interactive)
 //   PORT           optional — health endpoint port (defaults to 10000)
 

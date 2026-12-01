@@ -29,7 +29,7 @@ async function ensureTable() {
     CREATE TABLE IF NOT EXISTS asadmd_settings (
       key        TEXT PRIMARY KEY,
       value      TEXT NOT NULL,
-      updated_at BIGINT NOT NULL DEFAULT 0
+      updated_at BIGINT NOT NULL
     )
   `)
 }

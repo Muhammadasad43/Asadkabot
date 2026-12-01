@@ -198,13 +198,11 @@ async function useDeviceAuthState(phone) {
         }
         if (delKeys.length) await pool.query('DELETE FROM asadmd_device_auth WHERE key = ANY($1::text[])', [delKeys])
         if (upKeys.length) {
-          const now = Date.now()
-          await pool.batch(
-            upKeys.map((k, i) => ({
-              text: `INSERT INTO asadmd_device_auth (key, value, updated_at) VALUES ($1, $2, $3)
-                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-              params: [k, upVals[i], now],
-            }))
+          await pool.query(
+            `INSERT INTO asadmd_device_auth (key, value, updated_at)
+             SELECT t.k, t.v::jsonb, $3 FROM unnest($1::text[], $2::text[]) AS t(k, v)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+            [upKeys, upVals, Date.now()]
           )
         }
       },
