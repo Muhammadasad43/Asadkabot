@@ -282,7 +282,7 @@ async function start() {
     settingsLoaded = true;
     await loadSettings();
   }
-  const { state, saveCreds } = await useCachedPgAuthState();
+  const { state, saveCreds, clearAuth } = await useCachedPgAuthState();
 
   if (!state.creds.registered && !phoneNumber) {
     if (process.env.ASADMD_PHONE_NUMBER) {
@@ -358,9 +358,19 @@ async function start() {
       console.log('[Asad MD] close reason:', lastDisconnect?.error?.message);
 
       if (statusCode === DisconnectReason.loggedOut) {
-        console.log('\n[Asad MD] Logged out from WhatsApp. Not reconnecting.');
-        console.log('Set a fresh ASADMD_PHONE_NUMBER and delete ./auth-cache/, or wipe the asadmd_auth table in Neon, then restart.');
-        process.exit(1);
+        console.log('\n[Asad MD] Logged out from WhatsApp (e.g. removed from Linked Devices).');
+        console.log('[Asad MD] Clearing the old session automatically and requesting a fresh pairing code...');
+        clearAuth().catch((e) => console.log('[Asad MD] Could not fully clear the old session:', e?.message || e));
+        // Force start() to read ASADMD_PHONE_NUMBER again instead of reusing the dead session.
+        phoneNumber = null;
+        reconnectAttempts = 0;
+        setTimeout(() => {
+          start().catch((e) => {
+            console.error('[Asad MD] Restart failed:', e);
+            process.exit(1);
+          });
+        }, 1500);
+        return;
       }
 
       if (statusCode === DisconnectReason.connectionReplaced) {
