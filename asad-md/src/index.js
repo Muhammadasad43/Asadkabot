@@ -372,16 +372,20 @@ async function start() {
       if (statusCode === DisconnectReason.loggedOut) {
         console.log('\n[Asad MD] Logged out from WhatsApp (e.g. removed from Linked Devices).');
         console.log('[Asad MD] Clearing the old session automatically and requesting a fresh pairing code...');
-        clearAuth().catch((e) => console.log('[Asad MD] Could not fully clear the old session:', e?.message || e));
         // Force start() to read ASADMD_PHONE_NUMBER again instead of reusing the dead session.
         phoneNumber = null;
         reconnectAttempts = 0;
-        setTimeout(() => {
-          start().catch((e) => {
-            console.error('[Asad MD] Restart failed:', e);
-            process.exit(1);
+        // Wait for the wipe to finish BEFORE restarting, otherwise start() can reload the old creds.
+        clearAuth()
+          .catch((e) => console.log('[Asad MD] Could not fully clear the old session:', e?.message || e))
+          .finally(() => {
+            setTimeout(() => {
+              start().catch((e) => {
+                console.error('[Asad MD] Restart failed:', e);
+                process.exit(1);
+              });
+            }, 1500);
           });
-        }, 1500);
         return;
       }
 
@@ -394,28 +398,16 @@ async function start() {
       // restartRequired is a normal step right after pairing, not a failure — don't count it.
       if (statusCode !== DisconnectReason.restartRequired) reconnectAttempts += 1;
 
-      // Some failures (e.g. code 405 "Connection Failure") never send an explicit
-      // logged-out signal, they just loop forever. After enough failed attempts in a
-      // row, treat the session as unrecoverable, wipe it, and request a fresh pairing
-      // code automatically rather than looping forever.
-      const REPEATED_FAILURE_LIMIT = 6;
-      if (statusCode !== DisconnectReason.restartRequired && reconnectAttempts >= REPEATED_FAILURE_LIMIT) {
-        console.log(`\n[Asad MD] ${reconnectAttempts} reconnect attempts failed in a row (code ${statusCode ?? 'unknown'}: ${lastDisconnect?.error?.message || 'unknown'}).`);
-        console.log('[Asad MD] Clearing the session and requesting a fresh pairing code as a last resort...');
-        clearAuth().catch((e) => console.log('[Asad MD] Could not fully clear the old session:', e?.message || e));
-        phoneNumber = null;
-        reconnectAttempts = 0;
-        setTimeout(() => {
-          start().catch((e) => {
-            console.error('[Asad MD] Restart failed:', e);
-            process.exit(1);
-          });
-        }, 2000);
-        return;
+      // IMPORTANT: only a real logout (401) wipes the session. Codes like 405/408/428/500
+      // are network / WhatsApp-side problems; wiping a valid session on those just throws
+      // away a working login and forces a new pairing code (and too many pairing requests
+      // can get the number temporarily blocked from linking). So: keep retrying, never wipe.
+      if (reconnectAttempts === 6 || reconnectAttempts % 20 === 0) {
+        console.log(`[Asad MD] ${reconnectAttempts} reconnect attempts failed (code ${statusCode ?? 'unknown'}). Session is KEPT. Check: only one copy of the bot running, DATABASE_URL reachable, no other deploy using the same session.`);
       }
 
       const delay =
-        statusCode === DisconnectReason.restartRequired ? 500 : Math.min(3000 * reconnectAttempts, 30000);
+        statusCode === DisconnectReason.restartRequired ? 500 : Math.min(3000 * reconnectAttempts, 60000);
       console.log(`[Asad MD] Connection closed (code ${statusCode ?? 'unknown'}). Reconnecting in ${Math.round((delay / 1000) * 10) / 10}s...`);
       setTimeout(() => {
         start().catch((e) => {
