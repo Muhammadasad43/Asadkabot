@@ -356,6 +356,18 @@ async function start() {
       setSchedulerOnline(false);
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       console.log('[Asad MD] close reason:', lastDisconnect?.error?.message);
+      {
+        // Verbose debugger: print everything Baileys/WhatsApp actually sent back,
+        // so an unclear error (like generic "Connection Failure") can be diagnosed
+        // instead of guessing. Safe to remove later by deleting this block.
+        const err = lastDisconnect?.error;
+        const payload = err?.output?.payload;
+        const data = err?.data;
+        console.log('[debug] statusCode:', err?.output?.statusCode, '| name:', err?.name);
+        if (payload) console.log('[debug] payload:', JSON.stringify(payload));
+        if (data !== undefined) console.log('[debug] data:', JSON.stringify(data));
+        if (err?.stack) console.log('[debug] stack (first 3 lines):', err.stack.split('\n').slice(0, 3).join(' | '));
+      }
 
       if (statusCode === DisconnectReason.loggedOut) {
         console.log('\n[Asad MD] Logged out from WhatsApp (e.g. removed from Linked Devices).');
