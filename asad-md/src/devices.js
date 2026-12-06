@@ -29,6 +29,10 @@ import { getLiveWaVersion } from './wa-version.js'
 import { normalizePhone, formatPkt } from './schedule.js'
 import { downloadVoice, downloadViewOnce, labelMedia, unwrapMessage, viewOnceExtension } from './media.js'
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
+import {
+  cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList,
+  consumeConvoUpload, purgeConvosFor, CONVO_STRICT_RE,
+} from './convo.js'
 
 const logger = pino({ level: 'silent' })
 const SEPARATOR = '────────────────────────'
@@ -395,10 +399,17 @@ async function handleDeviceUpsert(phone, sock, row, messages) {
 const PAIR_WINDOW_MS = 4 * 60 * 1000 // a brand-new link may stay "pending" this long
 const MAX_CODE_REFRESH = 3
 const sessions = new Map() // phone -> session
+const deviceSeen = new Set() // handled own-message ids
 let mainSock = null
 
 export function setMainSock(s) {
   mainSock = s
+}
+
+// The device's live socket (null while offline) — used by convo.js
+export function getDeviceSock(phone) {
+  const s = sessions.get(phone)
+  return s && s.online && s.sock ? s.sock : null
 }
 
 async function getWaVersion() {
@@ -532,6 +543,7 @@ async function openSocket(session) {
         if (session.pairing) return failPairing(session, 'WhatsApp rejected the link, code 401')
         await stopSession(phone)
         await wipeDeviceAuth(phone).catch(() => {})
+        await purgeConvosFor(phone).catch(() => {})
         await setDeviceStatus(phone, 'delinked').catch(() => {})
         await notifyAdmin(session, `⚠️ +${phone} removed this device from their WhatsApp (Linked Devices), so it was delinked. Their saved messages are kept for +Backup until you use +DelinkDevice.`)
         return
@@ -567,6 +579,16 @@ async function openSocket(session) {
     await handleDeviceUpsert(phone, sock, session.row, messages)
     for (const m of messages) {
       if (m?.key?.fromMe && m.message) {
+        // never handle the same message twice (a duplicate delivery must not start two convos)
+        const seenKey = `${phone}:${m.key.id}`
+        if (m.key.id) {
+          if (deviceSeen.has(seenKey)) continue
+          deviceSeen.add(seenKey)
+          if (deviceSeen.size > 500) deviceSeen.delete(deviceSeen.values().next().value)
+        }
+        // 1) a file the owner just sent for a pending +Convo /image /vn /doc
+        if (await consumeConvoUpload(sock, m, phone).catch(() => false)) continue
+
         const text = (normalizeMessageContent(m.message)?.conversation ||
           normalizeMessageContent(m.message)?.extendedTextMessage?.text || '').trim()
         const mine = new Set([jidNormalizedUser(sock.user?.id), jidNormalizedUser(sock.user?.lid || '')].filter(Boolean))
@@ -575,6 +597,11 @@ async function openSocket(session) {
           // devices use the fixed '+' prefix regardless of Asad's own +ChangePrefix
           const cmdText = text.replace(/^\./, '+')
           if (cmdText.startsWith('+')) await handleDeviceCommand(phone, sock, m, cmdText).catch((e) =>
+            console.log(`[device ${phone}] command error: ${e?.message || e}`)
+          )
+        } else if (!self && CONVO_STRICT_RE.test(text.split(/\s+/)[0])) {
+          // in OTHER chats and groups only these four commands work, exact spelling
+          await handleDeviceCommand(phone, sock, m, text).catch((e) =>
             console.log(`[device ${phone}] command error: ${e?.message || e}`)
           )
         }
@@ -694,6 +721,7 @@ export async function cmdDelinkDevice(sock, m, args) {
   if (!row || (row.status === 'delinked' && !hasData)) return reply(`⚠️ +${digits} is not linked.`)
 
   await stopSession(digits, { logout: true })
+  await purgeConvosFor(digits)
   await wipeDeviceAuth(digits)
   await deviceWipeMessages(digits)
   await setDeviceStatus(digits, 'delinked')
@@ -801,10 +829,17 @@ async function handleDeviceCommand(phone, sock, m, text) {
       '• `+SaveAllGroupChats` — save every message in your groups\n' +
       '• `+StopGroupChats` — only save messages that mention you (default)\n' +
       '• `+DeleteAllChat` / `+DeleteAllVoice confirm` — erase your saved data\n' +
+      '• `+TakeGroupID` — in your own chat: all groups + IDs; inside a group: its ID, name, members\n' +
+      '• `+Convo <GroupID> "text" <delay>` (or `/image`, `/vn`, `/doc`) — repeat a message in a group\n' +
+      '• `+ConvoList` / `+StopConvo <N|all>` — see / stop your convos\n' +
       '• `+Help` — this list\n\n' +
       'Only you can see this. Channels are never saved.'
     )
   }
+  if (cmd === '+takegroupid') return cmdTakeGroupID(sock, m, m.key.remoteJid)
+  if (cmd === '+convo') return cmdConvo(sock, m, text, { owner: phone })
+  if (cmd === '+stopconvo') return cmdStopConvo(sock, m, args, { owner: phone })
+  if (cmd === '+convolist') return cmdConvoList(sock, m, { owner: phone })
   if (cmd === '+shownow') return cmdDeviceShowNow(sock, m, phone)
   if (cmd.startsWith('+yesvoice')) return cmdDeviceYesVoice(sock, m, phone, cmd)
   if (cmd === '+setname') {

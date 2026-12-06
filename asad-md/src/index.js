@@ -30,7 +30,8 @@ import makeWASocket, {
 
 import { warmDb } from './store.js'; // also creates the pool on first import
 import { usePgAuthState, closePgAuth } from './auth-store.js';
-import { startLinkedDevices, setMainSock } from './devices.js';
+import { startLinkedDevices, setMainSock, getDeviceSock } from './devices.js';
+import { startConvo, consumeConvoUpload } from './convo.js';
 import { loadSettings, toCanonical } from './settings.js';
 import { backupRouter, BACKUP_PORT } from './backup.js';
 import { getLiveWaVersion } from './wa-version.js';
@@ -232,6 +233,7 @@ function toSeconds(ts) {
 async function maybeRunCommand(sock, m) {
   // Only messages sent from MY account count (fromMe) — nobody else can run commands.
   if (!m?.key?.fromMe || !m.message) return;
+  if (await consumeConvoUpload(sock, m, 'main').catch(() => false)) return;
   const self = isSelfChat(sock, m.key);
 
   const text = toCanonical(getText(m.message));
@@ -460,6 +462,7 @@ process.on('SIGTERM', async () => {
 startHealthServer();
 warmDb();
 startScheduler(() => currentSock);
+startConvo({ getMainSock: () => currentSock, getDeviceSock });
 start().catch((e) => {
   console.error('[Asad MD] Fatal error while starting:', e);
   process.exit(1);

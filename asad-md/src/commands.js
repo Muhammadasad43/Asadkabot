@@ -9,7 +9,9 @@
 //   +Schedule <num> "msg" [time] — schedule a message (see schedule.js)
 //   +Schedule early=<ms> / delay=<ms> — send scheduled messages early/late
 //   +ScheduleList / +Unschedule <N> — list / cancel scheduled messages
-//   +TakeGroupID              — list every group you're in with its numeric ID
+//   +TakeGroupID              — own chat: list every group + ID · inside a group: its ID, name, member count
+//   +Convo <GroupID> "msg" <delay> / /image /vn /doc — repeat a message in a group (see convo.js)
+//   +ConvoList / +StopConvo <N|all> — list / stop running convos
 //   +LinkDevice <num>         — link someone else's own WhatsApp as a scoped device
 //   +DelinkDevice <num>       — unlink a device and erase its saved data
 //   +LinkedDevices            — list currently linked devices
@@ -33,6 +35,7 @@ import { cmdChatGPT } from './chatgpt.js'
 import { cmdChatHistory, cmdSendVoice, cmdSendVoiceAll, ALLOW_SHARE } from './chathistory.js'
 import { cmdLinkDevice, cmdDelinkDevice, cmdLinkedDevices } from './devices.js'
 import { cmdBackup } from './backup.js'
+import { cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList } from './convo.js'
 import { applyPrefix, getPrefix, setPrefix, validatePrefix, DEFAULT_PREFIX } from './settings.js'
 
 let pendingVoiceBatch = null // { voiceList, viewOnceList, chatJid, createdAt }
@@ -503,45 +506,6 @@ async function cmdDeleteAllVoice(sock, m, args) {
   console.log(`[cmd] +DeleteAllVoice — deleted ${deleted} files, ${failed} failed`)
 }
 
-// ─── +TakeGroupID ───────────────────────────────────────────────────────
-// Lists every group the linked account currently participates in, with
-// each group's numeric WhatsApp ID (the part before @g.us).
-async function cmdTakeGroupID(sock, m) {
-  const jid = m.key.remoteJid
-
-  let groups
-  try {
-    groups = await sock.groupFetchAllParticipating()
-  } catch (e) {
-    await sock.sendMessage(jid, { text: `Could not fetch groups: ${e.message}` }, { quoted: m })
-    console.log(`[cmd] +TakeGroupID error: ${e?.message || e}`)
-    return
-  }
-
-  const list = Object.values(groups || {})
-  if (list.length === 0) {
-    await sock.sendMessage(jid, { text: 'You are not in any groups.' }, { quoted: m })
-    return
-  }
-
-  list.sort((a, b) => (a.subject || '').localeCompare(b.subject || ''))
-
-  const lines = list.map((g, i) => {
-    const numericId = userPartOf(g.id) // strips '@g.us'
-    return `${i + 1}. *${g.subject || '(no name)'}*\n   ID: \`${numericId}\`\n   Full JID: \`${g.id}\``
-  })
-
-  const body = `*👥 YOUR GROUPS (Total: ${list.length}):*\n\n${lines.join('\n\n')}`
-
-  const chunks = chunkText(body)
-  for (let i = 0; i < chunks.length; i++) {
-    await sock.sendMessage(jid, { text: chunks[i] }, i === 0 ? { quoted: m } : {})
-    if (i < chunks.length - 1) await sleep(500)
-  }
-
-  console.log(`[cmd] +TakeGroupID — listed ${list.length} groups`)
-}
-
 // ─── +ChangePrefix / +ResetPrefix ───────────────────────────────────────
 async function cmdChangePrefix(sock, m, args) {
   const jid = m.key.remoteJid
@@ -580,7 +544,7 @@ async function cmdResetPrefix(sock, m) {
 // Commands typed in OTHER people's chats are strict: exact spelling/casing and
 // "-help" only. Anything else (like "+1") is silently ignored there.
 const STRICT_RE =
-  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|ChatHistory|SendVoiceAll|TakeGroupID|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|SendVoice)\d+)$/
+  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|SendVoice)\d+)$/
 
 // Safe mode only (ASADMD_ALLOW_SHARE_IN_GROUPS=0): these show or change MY data,
 // so outside my own chat they answer in my own chat. By default every command
@@ -588,6 +552,7 @@ const STRICT_RE =
 const PRIVATE_KEYS = new Set([
   'shownow', 'yesvoice', 'yesview', 'schedule', 'schedulelist',
   'unschedule', 'deleteallchat', 'deleteallvoice', 'takegroupid',
+  'convo', 'stopconvo', 'convolist',
 ])
 
 function selfProxy(sock, m) {
@@ -652,7 +617,13 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
     } else if (cmd === '+deleteallvoice') {
       await cmdDeleteAllVoice(sock, target, args)
     } else if (cmd === '+takegroupid') {
-      await cmdTakeGroupID(sock, target)
+      await cmdTakeGroupID(sock, target, origin)
+    } else if (cmd === '+convo') {
+      await cmdConvo(sock, target, text, { owner: 'main' })
+    } else if (cmd === '+stopconvo') {
+      await cmdStopConvo(sock, target, args, { owner: 'main' })
+    } else if (cmd === '+convolist') {
+      await cmdConvoList(sock, target, { owner: 'main' })
     } else if (cmd === '+linkdevice') {
       await cmdLinkDevice(sock, m, args)
     } else if (cmd === '+delinkdevice') {
