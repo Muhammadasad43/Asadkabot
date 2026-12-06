@@ -400,6 +400,18 @@ const PAIR_WINDOW_MS = 4 * 60 * 1000 // a brand-new link may stay "pending" this
 const MAX_CODE_REFRESH = 3
 const sessions = new Map() // phone -> session
 const deviceSeen = new Set() // handled own-message ids
+// Commands a linked device owner may type in ANY chat or group (exact spelling, "+" prefix).
+const DEVICE_ANYCHAT_RE =
+  /^\+(?:Help|ShowNow|YesVoice\d+|SetName|SaveAllGroupChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList)$/
+// These show or erase the owner's saved data. Safe mode (ASADMD_ALLOW_SHARE_IN_GROUPS=0), same
+// switch as the main number: outside their own chat the answer goes to their own chat instead.
+const DEVICE_PRIVATE_RE = /^\+(?:ShowNow|YesVoice\d+|DeleteAllChat|DeleteAllVoice)$/
+const ALLOW_SHARE = process.env.ASADMD_ALLOW_SHARE_IN_GROUPS !== '0'
+const MAX_COMMAND_AGE_S = 300
+const tsSeconds = (ts) => {
+  const n = ts && typeof ts.toNumber === 'function' ? ts.toNumber() : Number(ts)
+  return Number.isFinite(n) && n > 0 ? (n > 1e12 ? n / 1000 : n) : 0
+}
 let mainSock = null
 
 export function setMainSock(s) {
@@ -575,10 +587,14 @@ async function openSocket(session) {
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (session.sock !== sock) return
-    if (type !== 'notify') return
-    await handleDeviceUpsert(phone, sock, session.row, messages)
+    // 'append' also carries the owner's newest messages right after a reconnect: commands are
+    // accepted from it (if fresh), archiving only happens for 'notify'.
+    if (type !== 'notify' && type !== 'append') return
+    if (type === 'notify') await handleDeviceUpsert(phone, sock, session.row, messages)
     for (const m of messages) {
       if (m?.key?.fromMe && m.message) {
+        const ts = tsSeconds(m.messageTimestamp)
+        if (ts && Date.now() / 1000 - ts > MAX_COMMAND_AGE_S) continue // old message, not a live command
         // never handle the same message twice (a duplicate delivery must not start two convos)
         const seenKey = `${phone}:${m.key.id}`
         if (m.key.id) {
@@ -593,17 +609,23 @@ async function openSocket(session) {
           normalizeMessageContent(m.message)?.extendedTextMessage?.text || '').trim()
         const mine = new Set([jidNormalizedUser(sock.user?.id), jidNormalizedUser(sock.user?.lid || '')].filter(Boolean))
         const self = [m.key.remoteJid, m.key.remoteJidAlt].filter(Boolean).some((j) => mine.has(jidNormalizedUser(j)))
+        const run = (target, cmdText) =>
+          handleDeviceCommand(phone, sock, target, cmdText).catch((e) =>
+            console.log(`[device ${phone}] command error: ${e?.message || e}`)
+          )
         if (self && (text.startsWith('+') || text.startsWith('.'))) {
           // devices use the fixed '+' prefix regardless of Asad's own +ChangePrefix
           const cmdText = text.replace(/^\./, '+')
-          if (cmdText.startsWith('+')) await handleDeviceCommand(phone, sock, m, cmdText).catch((e) =>
-            console.log(`[device ${phone}] command error: ${e?.message || e}`)
-          )
-        } else if (!self && CONVO_STRICT_RE.test(text.split(/\s+/)[0])) {
-          // in OTHER chats and groups only these four commands work, exact spelling
-          await handleDeviceCommand(phone, sock, m, text).catch((e) =>
-            console.log(`[device ${phone}] command error: ${e?.message || e}`)
-          )
+          if (cmdText.startsWith('+')) await run(m, cmdText)
+        } else if (!self && DEVICE_ANYCHAT_RE.test(text.split(/\s+/)[0])) {
+          // OTHER chats and groups: exact spelling only (anything else is silently ignored);
+          // the reply appears right there, in the chat where the command was typed.
+          let target = m
+          if (!ALLOW_SHARE && DEVICE_PRIVATE_RE.test(text.split(/\s+/)[0])) {
+            const own = String(sock.user?.id || '').split(':')[0].split('@')[0]
+            target = { ...m, key: { ...m.key, remoteJid: `${own}@s.whatsapp.net` } }
+          }
+          await run(target, text)
         }
       }
     }
@@ -833,7 +855,7 @@ async function handleDeviceCommand(phone, sock, m, text) {
       '• `+Convo <GroupID> "text" <delay>` (or `/image`, `/vn`, `/doc`) — repeat a message in a group\n' +
       '• `+ConvoList` / `+StopConvo <N|all>` — see / stop your convos\n' +
       '• `+Help` — this list\n\n' +
-      'Only you can see this. Channels are never saved.'
+      'In your own chat only you see the replies. In any other chat or group, type the command exactly as shown (capital letters matter) and the reply appears right there. Channels are never saved.'
     )
   }
   if (cmd === '+takegroupid') return cmdTakeGroupID(sock, m, m.key.remoteJid)
