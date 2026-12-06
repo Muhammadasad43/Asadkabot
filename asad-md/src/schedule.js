@@ -47,6 +47,24 @@ export function normalizePhone(raw) {
   return /^\d{8,15}$/.test(digits) ? digits : null
 }
 
+// A group ID (what +TakeGroupID shows, e.g. 120363012345678901) or a phone number.
+// Phones are at most 15 digits; real group IDs are 18 digits, or "<phone>-<timestamp>" (old groups).
+export function normalizeTarget(raw) {
+  const s = String(raw || '').trim()
+  const g = s.replace(/@g\.us$/i, '')
+  if (/@g\.us$/i.test(s) || /^\d{16,}$/.test(g) || /^\d{10,}-\d{6,}$/.test(g)) {
+    return /^\d+(?:-\d+)?$/.test(g) ? { digits: g, isGroup: true } : null
+  }
+  const digits = normalizePhone(s)
+  return digits ? { digits, isGroup: false } : null
+}
+
+// "+923001234567" or 'group "Name"' — for messages shown to the user
+const labelOf = (row) =>
+  String(row.jid || '').endsWith('@g.us')
+    ? `group "${row.target_name || row.phone}"`
+    : `+${row.phone}`
+
 // ─── date/time ────────────────────────────────────────────────────────
 const MONTH_NAMES = [
   'january', 'february', 'march', 'april', 'may', 'june',
@@ -201,8 +219,8 @@ export function parseScheduleCommand(text, nowMs = Date.now()) {
   }
   if (!timeRaw) return { error: 'Put the time inside [brackets], e.g. [5:30PM 3-Nov].' }
 
-  const digits = normalizePhone(phoneRaw)
-  if (!digits) return { error: 'I could not read that phone number.' }
+  const target = normalizeTarget(phoneRaw)
+  if (!target) return { error: 'I could not read that phone number or group ID.' }
 
   const when = parseWhen(timeRaw, nowMs)
   if (when.error) return { error: when.error }
@@ -211,7 +229,7 @@ export function parseScheduleCommand(text, nowMs = Date.now()) {
       error: `That time (${formatPkt(when.ms)}) has already passed. Now it is ${formatPkt(nowMs)} (GMT+5).`,
     }
   }
-  return { digits, message, sendAt: when.ms, shifted: when.shifted }
+  return { digits: target.digits, isGroup: target.isGroup, message, sendAt: when.ms, shifted: when.shifted }
 }
 
 // ─── database ─────────────────────────────────────────────────────────
@@ -233,6 +251,7 @@ async function ensureSchema() {
       error      TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_asadmd_schedules_due ON asadmd_schedules (status, send_at);
+    ALTER TABLE asadmd_schedules ADD COLUMN IF NOT EXISTS target_name TEXT;
   `)
   schemaReady = true
 }
@@ -312,25 +331,37 @@ export async function cmdSchedule(sock, m, text) {
     return
   }
 
-  // resolve the real WhatsApp JID (handles LID); fall back to plain JID
   let targetJid = `${p.digits}@s.whatsapp.net`
-  try {
-    const res = await sock.onWhatsApp(p.digits)
-    const hit = Array.isArray(res) ? res[0] : null
-    if (hit && hit.exists === false) {
-      await sock.sendMessage(jid, { text: `⚠️ +${p.digits} is not on WhatsApp. Nothing scheduled.` }, { quoted: m })
+  let targetName = null
+  if (p.isGroup) {
+    // group: the ID must belong to a group this account is in
+    targetJid = `${p.digits}@g.us`
+    try {
+      targetName = (await sock.groupMetadata(targetJid))?.subject || null
+    } catch {
+      await sock.sendMessage(jid, { text: '⚠️ I could not open that group. Check the ID with +TakeGroupID, and make sure this account is a member. Nothing scheduled.' }, { quoted: m })
       return
     }
-    if (hit?.jid) targetJid = hit.jid
-  } catch {
-    /* lookup failed: keep the plain JID */
+  } else {
+    // resolve the real WhatsApp JID (handles LID); fall back to plain JID
+    try {
+      const res = await sock.onWhatsApp(p.digits)
+      const hit = Array.isArray(res) ? res[0] : null
+      if (hit && hit.exists === false) {
+        await sock.sendMessage(jid, { text: `⚠️ +${p.digits} is not on WhatsApp. Nothing scheduled.` }, { quoted: m })
+        return
+      }
+      if (hit?.jid) targetJid = hit.jid
+    } catch {
+      /* lookup failed: keep the plain JID */
+    }
   }
 
   await ensureSchema()
   const r = await pool.query(
-    `INSERT INTO asadmd_schedules (jid, phone, message, send_at, notify_jid, created_at)
-     VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-    [targetJid, p.digits, p.message, p.sendAt, jid, Date.now()]
+    `INSERT INTO asadmd_schedules (jid, phone, message, send_at, notify_jid, created_at, target_name)
+     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+    [targetJid, p.digits, p.message, p.sendAt, jid, Date.now(), targetName]
   )
   const id = r.rows[0].id
   const preview = p.message.length > 200 ? p.message.slice(0, 200) + '…' : p.message
@@ -339,20 +370,20 @@ export async function cmdSchedule(sock, m, text) {
     {
       text:
         `✅ Message scheduled (#${id})\n` +
-        `To: +${p.digits}\n` +
+        `To: ${p.isGroup ? `group "${targetName || p.digits}"` : `+${p.digits}`}\n` +
         `When: ${formatPkt(p.sendAt)} (GMT+5)\n` +
         `Message: "${preview}"`,
     },
     { quoted: m }
   )
-  console.log(`[schedule] #${id} → +${p.digits} at ${formatPkt(p.sendAt)}${p.shifted ? ' (moved to tomorrow)' : ''}`)
+  console.log(`[schedule] #${id} → ${p.isGroup ? `group ${p.digits}` : `+${p.digits}`} at ${formatPkt(p.sendAt)}${p.shifted ? ' (moved to tomorrow)' : ''}`)
 }
 
 export async function cmdScheduleList(sock, m) {
   const jid = m.key.remoteJid
   await ensureSchema()
   const r = await pool.query(
-    `SELECT id, phone, message, send_at FROM asadmd_schedules
+    `SELECT id, phone, jid, target_name, message, send_at FROM asadmd_schedules
      WHERE status = 'pending' ORDER BY send_at ASC LIMIT 50`
   )
   if (r.rows.length === 0) {
@@ -361,7 +392,7 @@ export async function cmdScheduleList(sock, m) {
   }
   const lines = r.rows.map((x) => {
     const pv = x.message.length > 40 ? x.message.slice(0, 40) + '…' : x.message
-    return `#${x.id} • +${x.phone}\n${formatPkt(Number(x.send_at))}\n"${pv}"`
+    return `#${x.id} • ${labelOf(x)}\n${formatPkt(Number(x.send_at))}\n"${pv}"`
   })
   await sock.sendMessage(
     jid,
@@ -431,7 +462,7 @@ async function fire(getSock, row) {
   const lateBy = Date.now() - Number(row.send_at)
   if (lateBy > 24 * 60 * 60 * 1000) {
     await pool.query(`UPDATE asadmd_schedules SET status = 'missed' WHERE id = $1`, [row.id])
-    await notify(sock, row, `⚠️ Scheduled message #${row.id} to +${row.phone} was not sent (the bot was offline for over 24 hours past ${formatPkt(Number(row.send_at))}).`)
+    await notify(sock, row, `⚠️ Scheduled message #${row.id} to ${labelOf(row)} was not sent (the bot was offline for over 24 hours past ${formatPkt(Number(row.send_at))}).`)
     return
   }
 
@@ -441,11 +472,11 @@ async function fire(getSock, row) {
       `UPDATE asadmd_schedules SET status = 'sent', sent_at = $2 WHERE id = $1`,
       [row.id, Date.now()]
     )
-    console.log(`[schedule] #${row.id} sent to +${row.phone}`)
+    console.log(`[schedule] #${row.id} sent to ${labelOf(row)}`)
     await notify(
       sock,
       row,
-      `📤 Scheduled message #${row.id} sent to +${row.phone}` +
+      `📤 Scheduled message #${row.id} sent to ${labelOf(row)}` +
         (lateBy > 2 * 60 * 1000 ? ' (late: the bot was offline)' : '')
     )
   } catch (e) {
@@ -457,7 +488,7 @@ async function fire(getSock, row) {
     )
     console.log(`[schedule] #${row.id} send error (${attempts}/3): ${e?.message || e}`)
     if (failed) {
-      await notify(sock, row, `❌ Scheduled message #${row.id} to +${row.phone} failed: ${e?.message || e}`)
+      await notify(sock, row, `❌ Scheduled message #${row.id} to ${labelOf(row)} failed: ${e?.message || e}`)
     }
   }
 }
