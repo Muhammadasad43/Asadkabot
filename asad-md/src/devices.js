@@ -26,7 +26,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys'
 import { pool } from './store.js'
 import { getLiveWaVersion } from './wa-version.js'
-import { normalizePhone, formatPkt } from './schedule.js'
+import { normalizePhone, formatPkt, cmdSchedule, cmdScheduleList, cmdUnschedule, purgeSchedulesFor } from './schedule.js'
 import { downloadVoice, downloadViewOnce, labelMedia, unwrapMessage, viewOnceExtension } from './media.js'
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
 import {
@@ -402,10 +402,10 @@ const sessions = new Map() // phone -> session
 const deviceSeen = new Set() // handled own-message ids
 // Commands a linked device owner may type in ANY chat or group (exact spelling, "+" prefix).
 const DEVICE_ANYCHAT_RE =
-  /^\+(?:Help|ShowNow|YesVoice\d+|SetName|SaveAllGroupChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList)$/
+  /^\+(?:Help|ShowNow|YesVoice\d+|YesView\d+|SetName|SaveAllGroupChats|SaveOnlyNeededChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList|Schedule|ScheduleList|Unschedule)$/
 // These show or erase the owner's saved data. Safe mode (ASADMD_ALLOW_SHARE_IN_GROUPS=0), same
 // switch as the main number: outside their own chat the answer goes to their own chat instead.
-const DEVICE_PRIVATE_RE = /^\+(?:ShowNow|YesVoice\d+|DeleteAllChat|DeleteAllVoice)$/
+const DEVICE_PRIVATE_RE = /^\+(?:ShowNow|YesVoice\d+|YesView\d+|DeleteAllChat|DeleteAllVoice)$/
 const ALLOW_SHARE = process.env.ASADMD_ALLOW_SHARE_IN_GROUPS !== '0'
 const MAX_COMMAND_AGE_S = 300
 const tsSeconds = (ts) => {
@@ -556,6 +556,7 @@ async function openSocket(session) {
         await stopSession(phone)
         await wipeDeviceAuth(phone).catch(() => {})
         await purgeConvosFor(phone).catch(() => {})
+        await purgeSchedulesFor(phone)
         await setDeviceStatus(phone, 'delinked').catch(() => {})
         await notifyAdmin(session, `⚠️ +${phone} removed this device from their WhatsApp (Linked Devices), so it was delinked. Their saved messages are kept for +Backup until you use +DelinkDevice.`)
         return
@@ -744,6 +745,7 @@ export async function cmdDelinkDevice(sock, m, args) {
 
   await stopSession(digits, { logout: true })
   await purgeConvosFor(digits)
+  await purgeSchedulesFor(digits)
   await wipeDeviceAuth(digits)
   await deviceWipeMessages(digits)
   await setDeviceStatus(digits, 'delinked')
@@ -798,6 +800,7 @@ async function cmdDeviceShowNow(sock, m, phone) {
     return
   }
   const voices = []
+  const views = []
   const byPerson = new Map()
   const order = []
   for (const r of rows) {
@@ -806,11 +809,13 @@ async function cmdDeviceShowNow(sock, m, phone) {
     if (!b) { b = { name: r.sender_name, items: [] }; byPerson.set(key, b); order.push(b) }
     let line = r.type === 'voice'
       ? (r.media_path && fs.existsSync(r.media_path) ? `🎤 Voice note → +YesVoice${(voices.push({ ...r }), voices.length)}` : '🎤 Voice note (file no longer stored)')
-      : r.type === 'viewonce' ? `📷 ${r.content}` : r.content
+      : r.type === 'viewonce'
+        ? (r.media_path && fs.existsSync(r.media_path) ? `📷 ${r.content} → +YesView${(views.push({ ...r }), views.length)}` : `📷 ${r.content}`)
+        : r.content
     if (r.deleted) line += '  (Deleted Message)'
     b.items.push({ ts: r.timestamp, line })
   }
-  devicePendingVoice.set(phone, { list: voices, createdAt: Date.now() })
+  devicePendingVoice.set(phone, { list: voices, views, createdAt: Date.now() })
 
   const blocks = order.map((b, i) => {
     const groups = groupByMinute(b.items)
@@ -835,6 +840,31 @@ async function cmdDeviceYesVoice(sock, m, phone, cmdRaw) {
   await sock.sendMessage(jid, { audio: fs.readFileSync(v.media_path), mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: m })
 }
 
+async function cmdDeviceYesView(sock, m, phone, cmdRaw) {
+  const jid = m.key.remoteJid
+  const match = /^\+yesview(\d+)$/i.exec(cmdRaw)
+  const state = devicePendingVoice.get(phone)
+  if (!match || !state) return sock.sendMessage(jid, { text: '⚠️ Send +ShowNow first.' }, { quoted: m })
+  const N = parseInt(match[1], 10)
+  const v = (state.views || [])[N - 1]
+  if (!v) return sock.sendMessage(jid, { text: `No view-once item #${N}.` }, { quoted: m })
+  if (!v.media_path || !fs.existsSync(v.media_path)) return sock.sendMessage(jid, { text: 'That file is no longer stored.' }, { quoted: m })
+  const ext = (v.media_path.split('.').pop() || '').toLowerCase()
+  const data = fs.readFileSync(v.media_path)
+  const caption = `View #${N} (${v.content}) from ${v.sender_name} • ${formatPkt(Number(v.timestamp))}`
+  if (ext === 'jpg' || ext === 'jpeg') await sock.sendMessage(jid, { image: data, caption: `📷 ${caption}` }, { quoted: m })
+  else if (ext === 'mp4') await sock.sendMessage(jid, { video: data, caption: `🎥 ${caption}` }, { quoted: m })
+  else if (ext === 'ogg') {
+    await sock.sendMessage(jid, { audio: data, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: m })
+    await sock.sendMessage(jid, { text: `🎤 ${caption}` })
+  } else if (ext === 'webp') {
+    await sock.sendMessage(jid, { sticker: data }, { quoted: m })
+    await sock.sendMessage(jid, { text: `🎨 ${caption}` })
+  } else {
+    await sock.sendMessage(jid, { document: data, fileName: `viewonce-${N}.${ext}`, mimetype: 'application/octet-stream', caption }, { quoted: m })
+  }
+}
+
 async function handleDeviceCommand(phone, sock, m, text) {
   const jid = m.key.remoteJid
   const tokens = text.trim().split(/\s+/)
@@ -846,19 +876,25 @@ async function handleDeviceCommand(phone, sock, m, text) {
     return reply(
       '*`👾 Your Asad MD Linked Device 👾`*\n\n' +
       '• `+ShowNow` — your saved messages & voices\n' +
-      '• `+YesVoice<N>` — send a saved voice note\n' +
+      '• `+YesVoice<N>` / `+YesView<N>` — send a saved voice note / view-once item\n' +
       '• `+SetName <name>` — save group messages that mention this name\n' +
       '• `+SaveAllGroupChats` — save every message in your groups\n' +
-      '• `+StopGroupChats` — only save messages that mention you (default)\n' +
+      '• `+StopGroupChats` or `+SaveOnlyNeededChats` — only save messages that mention you (default)\n' +
       '• `+DeleteAllChat` / `+DeleteAllVoice confirm` — erase your saved data\n' +
       '• `+TakeGroupID` — in your own chat: all groups + IDs; inside a group: its ID, name, members\n' +
       '• `+Convo <GroupID> "text" <delay>` (or `/image`, `/vn`, `/doc`) — repeat a message in a group\n' +
       '• `+ConvoList` / `+StopConvo <N|all>` — see / stop your convos\n' +
+      '• `+Schedule <number or GroupID> "text" [5:30PM 3-Nov]` (or `/image`, `/vn`, `/doc` instead of the text) — schedule a message\n' +
+      '• `+ScheduleList` / `+Unschedule <N>` — see / cancel your scheduled messages\n' +
       '• `+Help` — this list\n\n' +
       'In your own chat only you see the replies. In any other chat or group, type the command exactly as shown (capital letters matter) and the reply appears right there. Channels are never saved.'
     )
   }
   if (cmd === '+takegroupid') return cmdTakeGroupID(sock, m, m.key.remoteJid)
+  if (cmd === '+schedule') return cmdSchedule(sock, m, text, { owner: phone })
+  if (cmd === '+schedulelist') return cmdScheduleList(sock, m, { owner: phone })
+  if (cmd === '+unschedule') return cmdUnschedule(sock, m, args, { owner: phone })
+  if (cmd.startsWith('+yesview')) return cmdDeviceYesView(sock, m, phone, cmd)
   if (cmd === '+convo') return cmdConvo(sock, m, text, { owner: phone })
   if (cmd === '+stopconvo') return cmdStopConvo(sock, m, args, { owner: phone })
   if (cmd === '+convolist') return cmdConvoList(sock, m, { owner: phone })
@@ -874,7 +910,7 @@ async function handleDeviceCommand(phone, sock, m, text) {
     await setDeviceSaveAll(phone, true)
     return reply('✅ All your group messages and voices will now be saved.')
   }
-  if (cmd === '+stopgroupchats') {
+  if (cmd === '+stopgroupchats' || cmd === '+saveonlyneededchats') {
     await setDeviceSaveAll(phone, false)
     return reply('✅ Back to saving only messages that mention or reply to you in groups.')
   }

@@ -66,6 +66,7 @@ export function formatDuration(ms) {
 
 // ─── command parsing ──────────────────────────────────────────────────
 const TAGS = { '/image': 'image', '/vn': 'voice', '/voicenote': 'voice', '/doc': 'document' }
+export const MEDIA_TAGS = TAGS
 
 function toGroupJid(raw) {
   const id = String(raw || '').replace(/@g\.us$/i, '')
@@ -144,6 +145,7 @@ async function ensureSchema() {
 let getMainSock = () => null
 let getDeviceSock = () => null
 const sockFor = (owner) => (owner === 'main' ? getMainSock() : getDeviceSock(owner)) || null
+export const getOwnerSock = sockFor
 
 const convos = new Map() // id -> runtime convo
 const pending = new Map() // owner -> waiting-for-upload record
@@ -170,8 +172,8 @@ function rowToRuntime(r) {
   }
 }
 
-async function sendContent(sock, c) {
-  const jid = c.groupJid
+// Send stored content ({kind,text,media,mimetype,ptt,filename}) to any chat. Also used by schedule.js.
+export async function sendStored(sock, jid, c) {
   switch (c.kind) {
     case 'text':
       return sock.sendMessage(jid, { text: c.text })
@@ -190,6 +192,7 @@ async function sendContent(sock, c) {
       throw new Error(`unknown kind ${c.kind}`)
   }
 }
+const sendContent = (sock, c) => sendStored(sock, c.groupJid, c)
 
 async function notifyOwner(c, text) {
   try {
@@ -326,6 +329,23 @@ const USAGE =
   'For /image, /vn and /doc I ask you to send the file next (send *cancel* to abort).\n\n' +
   'Get the GroupID with +TakeGroupID. List with +ConvoList, stop with +StopConvo <number|all>.'
 
+// Ask the owner to send a file. When it arrives, finish(file, say) runs, where
+// file = { media, mimetype, ptt, filename, caption } and say(text) answers in the chat.
+export function requestUpload(owner, m, kind, finish) {
+  pending.set(owner, {
+    kind,
+    chatJids: [m.key.remoteJid, m.key.remoteJidAlt],
+    replyJid: m.key.remoteJid,
+    createdAt: Date.now(),
+    finish,
+  })
+}
+
+export function uploadPrompt(kind, what) {
+  const ask = kind === 'voice' ? 'Record a voice note or send an audio file (like an mp3)' : kind === 'image' ? 'Send the image' : 'Send the document (as a file)'
+  return `${MEDIA_ICON[kind]} ${ask} now. ${what}\nSend *cancel* to abort. I wait 3 minutes.`
+}
+
 // ─── +TakeGroupID ─────────────────────────────────────────────────────
 // Inside a group  -> that group's ID, name and member count.
 // Anywhere else   -> every group this account is in, with its ID.
@@ -411,20 +431,22 @@ export async function cmdConvo(sock, m, text, { owner }) {
     )
   }
 
-  pending.set(owner, {
-    kind: p.kind,
-    groupJid: p.groupJid,
-    groupName,
-    intervalMs: p.intervalMs,
-    chatJids: [m.key.remoteJid, m.key.remoteJidAlt],
-    replyJid: jid,
-    createdAt: Date.now(),
+  requestUpload(owner, m, p.kind, async (file, say) => {
+    const running2 = [...convos.values()].filter((c) => c.owner === owner).length
+    if (running2 >= MAX_CONVOS) {
+      await say(`⚠️ Limit of ${MAX_CONVOS} convo(s) reached. Stop one first with +StopConvo <number>.`)
+      return
+    }
+    const c = await createConvo(owner, {
+      groupJid: p.groupJid, groupName, kind: p.kind, intervalMs: p.intervalMs, notifyJid: jid,
+      media: file.media, mimetype: file.mimetype, ptt: file.ptt, filename: file.filename, text: file.caption,
+    })
+    await say(
+      `✅ Convo #${c.id} started\nGroup: ${groupName || userPart(p.groupJid)}\nEvery: ${formatDuration(p.intervalMs)}\n` +
+        `Content: ${describe(c)}\n\nStop it with +StopConvo ${c.id}`
+    )
   })
-  const what = p.kind === 'voice' ? 'Record a voice note or send an audio file (like an mp3)' : p.kind === 'image' ? 'Send the image' : 'Send the document (as a file)'
-  return reply(
-    `${MEDIA_ICON[p.kind]} ${what} now. It will be sent to *${groupName || userPart(p.groupJid)}* every ${formatDuration(p.intervalMs)}.\n` +
-      `Send *cancel* to abort. I wait 3 minutes.`
-  )
+  return reply(uploadPrompt(p.kind, `It will be sent to *${groupName || userPart(p.groupJid)}* every ${formatDuration(p.intervalMs)}.`))
 }
 
 // Called for EVERY message the owner sends (before normal command handling).
@@ -486,35 +508,24 @@ export async function consumeConvoUpload(sock, m, owner) {
     return true
   }
 
-  const running = [...convos.values()].filter((c) => c.owner === owner).length
-  if (running >= MAX_CONVOS) {
-    await say(`⚠️ Limit of ${MAX_CONVOS} convo(s) reached. Stop one first with +StopConvo <number>.`)
-    return true
-  }
-
-  const fields = { groupJid: p.groupJid, groupName: p.groupName, kind: p.kind, intervalMs: p.intervalMs, notifyJid: p.replyJid, media: buf }
+  const file = { media: buf }
   if (p.kind === 'image') {
-    fields.mimetype = node.mimetype || 'image/jpeg'
-    fields.text = node.caption || null
+    file.mimetype = node.mimetype || 'image/jpeg'
+    file.caption = node.caption || null
   } else if (p.kind === 'voice') {
-    const isAudioMsg = node === inner.audioMessage
-    fields.ptt = isAudioMsg ? !!node.ptt : false
-    fields.mimetype = node.mimetype || 'audio/ogg; codecs=opus'
+    file.ptt = node === inner.audioMessage ? !!node.ptt : false
+    file.mimetype = node.mimetype || 'audio/ogg; codecs=opus'
   } else {
-    fields.mimetype = node.mimetype || 'application/octet-stream'
-    fields.filename = node.fileName || 'file'
-    fields.text = node.caption || null
+    file.mimetype = node.mimetype || 'application/octet-stream'
+    file.filename = node.fileName || 'file'
+    file.caption = node.caption || null
   }
 
   try {
-    const c = await createConvo(owner, fields)
-    await say(
-      `✅ Convo #${c.id} started\nGroup: ${p.groupName || userPart(p.groupJid)}\nEvery: ${formatDuration(p.intervalMs)}\n` +
-        `Content: ${describe(c)}\n\nStop it with +StopConvo ${c.id}`
-    )
+    await p.finish(file, say)
   } catch (e) {
-    console.log(`[convo] create failed: ${e?.message || e}`)
-    await say(`⚠️ Could not start the convo: ${e?.message || e}`)
+    console.log(`[convo] upload finish failed: ${e?.message || e}`)
+    await say(`⚠️ Could not finish: ${e?.message || e}`)
   }
   return true
 }

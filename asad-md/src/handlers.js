@@ -11,7 +11,7 @@
 //      real payload for a placeholder row, we upgrade it.
 
 import pino from 'pino'
-import { store } from './store.js'
+import { store, pool } from './store.js'
 import {
   downloadVoice,
   downloadViewOnce,
@@ -21,6 +21,49 @@ import {
 } from './media.js'
 
 const logger = pino({ level: 'silent' })
+
+// ─── "save all group chats" switch (main number) ──────────────────────
+// Off (default): groups/channels are only logged when the message concerns me.
+// On: every message in the groups I am in is logged (channels stay filtered).
+// Stored in asadmd_settings so it survives restarts.
+let saveAllGroups = false
+let saveAllLoaded = null
+function loadSaveAll() {
+  if (!saveAllLoaded) {
+    saveAllLoaded = (async () => {
+      await pool.query('CREATE TABLE IF NOT EXISTS asadmd_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+      const r = await pool.query(`SELECT value FROM asadmd_settings WHERE key = 'save_all_groups'`)
+      saveAllGroups = r.rows[0]?.value === '1'
+    })().catch((e) => {
+      saveAllLoaded = null
+      console.log(`[settings] could not load save_all_groups: ${e?.message || e}`)
+    })
+  }
+  return saveAllLoaded
+}
+
+export async function getSaveAllGroups() {
+  await loadSaveAll()
+  return saveAllGroups
+}
+
+// returns true when the setting was also saved to the database
+export async function setSaveAllGroups(on) {
+  saveAllGroups = Boolean(on)
+  saveAllLoaded = Promise.resolve() // a later load must not overwrite what was just set
+  try {
+    await pool.query('CREATE TABLE IF NOT EXISTS asadmd_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    await pool.query(
+      `INSERT INTO asadmd_settings (key, value) VALUES ('save_all_groups', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [saveAllGroups ? '1' : '0']
+    )
+    return true
+  } catch (e) {
+    console.log(`[settings] could not save save_all_groups: ${e?.message || e}`)
+    return false
+  }
+}
 
 const REVOKE_TYPE = 0
 
@@ -204,6 +247,7 @@ export async function handleCall(sock, calls) {
 }
 
 export async function handleUpsert(sock, messages, type) {
+  await loadSaveAll()
   for (const m of messages || []) {
     try {
       if (!m || !m.key) continue
@@ -247,7 +291,11 @@ export async function handleUpsert(sock, messages, type) {
       let reasons = []
       if (nonInbox) {
         reasons = whyAboutMe(sock, inner)
-        if (reasons.length === 0) continue
+        if (reasons.length === 0) {
+          // "save all group chats" is on: keep every message of a real group (never channels)
+          if (saveAllGroups && jid.endsWith('@g.us')) reasons = ['all']
+          else continue
+        }
       }
       const chat_kind = !nonInbox ? 'private' : jid.endsWith('@newsletter') ? 'channel' : 'group'
       const chat_name = nonInbox ? await chatNameFor(sock, jid) : null

@@ -9,6 +9,7 @@
 
 import { pool } from './store.js'
 import { applyPrefix } from './settings.js'
+import { MEDIA_TAGS, requestUpload, uploadPrompt, sendStored, getOwnerSock } from './convo.js'
 
 const PKT_OFFSET_MS = 5 * 60 * 60 * 1000
 
@@ -58,6 +59,9 @@ export function normalizeTarget(raw) {
   const digits = normalizePhone(s)
   return digits ? { digits, isGroup: false } : null
 }
+
+const KIND_LABEL = { text: 'Message', image: 'Image', voice: 'Voice note', document: 'Document' }
+const KIND_ICON = { image: '📷', voice: '🎤', document: '📎' }
 
 // "+923001234567" or 'group "Name"' — for messages shown to the user
 const labelOf = (row) =>
@@ -198,24 +202,40 @@ export function parseWhen(input, nowMs = Date.now()) {
 export function parseScheduleCommand(text, nowMs = Date.now()) {
   const rest = String(text).replace(/^\+schedule\b/i, '').trim()
 
-  const first = rest.search(/["“”„]/)
-  const last = Math.max(rest.lastIndexOf('"'), rest.lastIndexOf('”'), rest.lastIndexOf('“'))
-  if (first === -1 || last <= first) return { error: 'Put the message inside "quotes".' }
-
-  const message = rest.slice(first + 1, last).trim()
-  if (!message) return { error: 'The message is empty.' }
-
-  const before = rest.slice(0, first)
-  const after = rest.slice(last + 1)
-
+  let kind = 'text'
+  let message = null
   let timeRaw = null
-  let phoneRaw = before
-  const inAfter = after.match(/\[([^\]]+)\]/)
-  const inBefore = before.match(/\[([^\]]+)\]/)
-  if (inAfter) timeRaw = inAfter[1]
-  else if (inBefore) {
-    timeRaw = inBefore[1]
-    phoneRaw = before.replace(inBefore[0], '')
+  let phoneRaw = ''
+
+  // /image, /vn, /voicenote, /doc instead of "message": the file is asked for afterwards
+  const hasQuote = /["“”„]/.test(rest)
+  const tagM = hasQuote ? null : rest.match(/(?:^|\s)(\/(?:image|vn|voicenote|doc))(?=[\s\[]|$)/i)
+  if (tagM) {
+    kind = MEDIA_TAGS[tagM[1].toLowerCase()]
+    const without = rest.replace(tagM[0], ' ')
+    const tm = without.match(/\[([^\]]+)\]/)
+    if (tm) {
+      timeRaw = tm[1]
+      phoneRaw = without.replace(tm[0], '')
+    }
+  } else {
+    const first = rest.search(/["“”„]/)
+    const last = Math.max(rest.lastIndexOf('"'), rest.lastIndexOf('”'), rest.lastIndexOf('“'))
+    if (first === -1 || last <= first) return { error: 'Put the message inside "quotes", or use /image, /vn or /doc instead.' }
+
+    message = rest.slice(first + 1, last).trim()
+    if (!message) return { error: 'The message is empty.' }
+
+    const before = rest.slice(0, first)
+    const after = rest.slice(last + 1)
+    phoneRaw = before
+    const inAfter = after.match(/\[([^\]]+)\]/)
+    const inBefore = before.match(/\[([^\]]+)\]/)
+    if (inAfter) timeRaw = inAfter[1]
+    else if (inBefore) {
+      timeRaw = inBefore[1]
+      phoneRaw = before.replace(inBefore[0], '')
+    }
   }
   if (!timeRaw) return { error: 'Put the time inside [brackets], e.g. [5:30PM 3-Nov].' }
 
@@ -229,7 +249,7 @@ export function parseScheduleCommand(text, nowMs = Date.now()) {
       error: `That time (${formatPkt(when.ms)}) has already passed. Now it is ${formatPkt(nowMs)} (GMT+5).`,
     }
   }
-  return { digits: target.digits, isGroup: target.isGroup, message, sendAt: when.ms, shifted: when.shifted }
+  return { digits: target.digits, isGroup: target.isGroup, kind, message, sendAt: when.ms, shifted: when.shifted }
 }
 
 // ─── database ─────────────────────────────────────────────────────────
@@ -252,6 +272,12 @@ async function ensureSchema() {
     );
     CREATE INDEX IF NOT EXISTS idx_asadmd_schedules_due ON asadmd_schedules (status, send_at);
     ALTER TABLE asadmd_schedules ADD COLUMN IF NOT EXISTS target_name TEXT;
+    ALTER TABLE asadmd_schedules ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT 'main';
+    ALTER TABLE asadmd_schedules ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'text';
+    ALTER TABLE asadmd_schedules ADD COLUMN IF NOT EXISTS mimetype TEXT;
+    ALTER TABLE asadmd_schedules ADD COLUMN IF NOT EXISTS filename TEXT;
+    ALTER TABLE asadmd_schedules ADD COLUMN IF NOT EXISTS ptt BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE asadmd_schedules ADD COLUMN IF NOT EXISTS media BYTEA;
   `)
   schemaReady = true
 }
@@ -305,12 +331,16 @@ function parseTiming(text) {
 // ─── commands ─────────────────────────────────────────────────────────
 const HELP_HINT = 'Send *+Schedule help* for instructions.'
 
-export async function cmdSchedule(sock, m, text) {
+export async function cmdSchedule(sock, m, text, { owner = 'main' } = {}) {
   const jid = m.key.remoteJid
 
   // +Schedule early=<ms>  /  +Schedule delay=<ms>
   const timing = parseTiming(text)
   if (timing) {
+    if (owner !== 'main') {
+      await sock.sendMessage(jid, { text: '⚠️ Only the main number can change the sending time offset.' }, { quoted: m })
+      return
+    }
     if (timing.error) {
       await sock.sendMessage(jid, { text: `⚠️ ${timing.error}\n${applyPrefix(HELP_HINT)}` }, { quoted: m })
       return
@@ -357,11 +387,41 @@ export async function cmdSchedule(sock, m, text) {
     }
   }
 
+  const toLabel = p.isGroup ? `group "${targetName || p.digits}"` : `+${p.digits}`
+  if (p.kind !== 'text') {
+    requestUpload(owner, m, p.kind, async (file, say) => {
+      if (p.sendAt <= Date.now() + 5000) {
+        await say(`⚠️ The time ${formatPkt(p.sendAt)} passed while I waited for your file. Nothing scheduled — send the command again with a later time.`)
+        return
+      }
+      await ensureSchema()
+      const ins = await pool.query(
+        `INSERT INTO asadmd_schedules
+           (jid, phone, message, send_at, notify_jid, created_at, target_name, owner, kind, mimetype, filename, ptt, media)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
+        [targetJid, p.digits, file.caption || '', p.sendAt, jid, Date.now(), targetName, owner, p.kind,
+         file.mimetype || null, file.filename || null, !!file.ptt, file.media]
+      )
+      const sid = ins.rows[0].id
+      await say(
+        `✅ ${KIND_LABEL[p.kind]} scheduled (#${sid})\n` +
+          `To: ${toLabel}\nWhen: ${formatPkt(p.sendAt)} (GMT+5)\n\nCancel it with +Unschedule ${sid}`
+      )
+      console.log(`[schedule] #${sid} (${owner}, ${p.kind}) → ${toLabel} at ${formatPkt(p.sendAt)}`)
+    })
+    await sock.sendMessage(
+      jid,
+      { text: uploadPrompt(p.kind, `It will be sent to ${toLabel} at ${formatPkt(p.sendAt)} (GMT+5).`) },
+      { quoted: m }
+    )
+    return
+  }
+
   await ensureSchema()
   const r = await pool.query(
-    `INSERT INTO asadmd_schedules (jid, phone, message, send_at, notify_jid, created_at, target_name)
-     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-    [targetJid, p.digits, p.message, p.sendAt, jid, Date.now(), targetName]
+    `INSERT INTO asadmd_schedules (jid, phone, message, send_at, notify_jid, created_at, target_name, owner)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+    [targetJid, p.digits, p.message, p.sendAt, jid, Date.now(), targetName, owner]
   )
   const id = r.rows[0].id
   const preview = p.message.length > 200 ? p.message.slice(0, 200) + '…' : p.message
@@ -379,18 +439,22 @@ export async function cmdSchedule(sock, m, text) {
   console.log(`[schedule] #${id} → ${p.isGroup ? `group ${p.digits}` : `+${p.digits}`} at ${formatPkt(p.sendAt)}${p.shifted ? ' (moved to tomorrow)' : ''}`)
 }
 
-export async function cmdScheduleList(sock, m) {
+export async function cmdScheduleList(sock, m, { owner = 'main' } = {}) {
   const jid = m.key.remoteJid
   await ensureSchema()
   const r = await pool.query(
-    `SELECT id, phone, jid, target_name, message, send_at FROM asadmd_schedules
-     WHERE status = 'pending' ORDER BY send_at ASC LIMIT 50`
+    `SELECT id, phone, jid, target_name, kind, message, send_at FROM asadmd_schedules
+     WHERE status = 'pending' AND owner = $1 ORDER BY send_at ASC LIMIT 50`,
+    [owner]
   )
   if (r.rows.length === 0) {
     await sock.sendMessage(jid, { text: 'No pending scheduled messages.' }, { quoted: m })
     return
   }
   const lines = r.rows.map((x) => {
+    if (x.kind && x.kind !== 'text') {
+      return `#${x.id} • ${labelOf(x)}\n${formatPkt(Number(x.send_at))}\n${KIND_ICON[x.kind] || '📎'} ${KIND_LABEL[x.kind] || x.kind}`
+    }
     const pv = x.message.length > 40 ? x.message.slice(0, 40) + '…' : x.message
     return `#${x.id} • ${labelOf(x)}\n${formatPkt(Number(x.send_at))}\n"${pv}"`
   })
@@ -401,7 +465,7 @@ export async function cmdScheduleList(sock, m) {
   )
 }
 
-export async function cmdUnschedule(sock, m, args) {
+export async function cmdUnschedule(sock, m, args, { owner = 'main' } = {}) {
   const jid = m.key.remoteJid
   const id = Number(String(args[0] || '').replace(/^#/, ''))
   if (!Number.isInteger(id) || id <= 0) {
@@ -410,8 +474,8 @@ export async function cmdUnschedule(sock, m, args) {
   }
   await ensureSchema()
   const r = await pool.query(
-    `UPDATE asadmd_schedules SET status = 'cancelled' WHERE id = $1 AND status = 'pending' RETURNING id`,
-    [id]
+    `UPDATE asadmd_schedules SET status = 'cancelled', media = NULL WHERE id = $1 AND status = 'pending' AND owner = $2 RETURNING id`,
+    [id, owner]
   )
   await sock.sendMessage(
     jid,
@@ -449,8 +513,9 @@ async function notify(sock, row, text) {
 
 async function fire(getSock, row) {
   armed.delete(row.id)
-  const sock = getSock()
-  if (!online || !sock) return // not connected: the next tick re-arms it
+  const owner = row.owner || 'main'
+  const sock = owner === 'main' ? (online ? getSock() : null) : getOwnerSock(owner)
+  if (!sock) return // not connected: the next tick re-arms it
 
   // claim it (a cancelled schedule is no longer 'pending', so it is skipped)
   const claim = await pool.query(
@@ -461,15 +526,18 @@ async function fire(getSock, row) {
 
   const lateBy = Date.now() - Number(row.send_at)
   if (lateBy > 24 * 60 * 60 * 1000) {
-    await pool.query(`UPDATE asadmd_schedules SET status = 'missed' WHERE id = $1`, [row.id])
+    await pool.query(`UPDATE asadmd_schedules SET status = 'missed', media = NULL WHERE id = $1`, [row.id])
     await notify(sock, row, `⚠️ Scheduled message #${row.id} to ${labelOf(row)} was not sent (the bot was offline for over 24 hours past ${formatPkt(Number(row.send_at))}).`)
     return
   }
 
   try {
-    await sock.sendMessage(row.jid, { text: row.message })
+    await sendStored(sock, row.jid, {
+      kind: row.kind || 'text', text: row.message, media: row.media,
+      mimetype: row.mimetype, ptt: row.ptt, filename: row.filename,
+    })
     await pool.query(
-      `UPDATE asadmd_schedules SET status = 'sent', sent_at = $2 WHERE id = $1`,
+      `UPDATE asadmd_schedules SET status = 'sent', sent_at = $2, media = NULL WHERE id = $1`,
       [row.id, Date.now()]
     )
     console.log(`[schedule] #${row.id} sent to ${labelOf(row)}`)
@@ -483,7 +551,7 @@ async function fire(getSock, row) {
     const attempts = row.attempts + 1
     const failed = attempts >= 3
     await pool.query(
-      `UPDATE asadmd_schedules SET status = $2, attempts = $3, error = $4 WHERE id = $1`,
+      `UPDATE asadmd_schedules SET status = $2, attempts = $3, error = $4, media = CASE WHEN $2 = 'failed' THEN NULL ELSE media END WHERE id = $1`,
       [row.id, failed ? 'failed' : 'pending', attempts, String(e?.message || e).slice(0, 300)]
     )
     console.log(`[schedule] #${row.id} send error (${attempts}/3): ${e?.message || e}`)
@@ -494,7 +562,6 @@ async function fire(getSock, row) {
 }
 
 async function tick(getSock) {
-  if (!online) return
   try {
     await ensureSchema()
     const now = Date.now()
@@ -533,4 +600,14 @@ export function startScheduler(getSock) {
     .catch((e) => console.log(`[schedule] init error: ${e?.message || e}`))
   timer = setInterval(() => tick(getSock), TICK_MS)
   console.log(`[schedule] scheduler started (timing: ${getTimingLabel()})`)
+}
+
+// A linked device was delinked / removed: drop its pending schedules.
+export async function purgeSchedulesFor(owner) {
+  try {
+    await ensureSchema()
+    await pool.query('DELETE FROM asadmd_schedules WHERE owner = $1', [owner])
+  } catch (e) {
+    console.log(`[schedule] purge for ${owner} failed: ${e?.message || e}`)
+  }
 }

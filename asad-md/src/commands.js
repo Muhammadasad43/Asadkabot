@@ -9,6 +9,8 @@
 //   +Schedule <num> "msg" [time] — schedule a message (see schedule.js)
 //   +Schedule early=<ms> / delay=<ms> — send scheduled messages early/late
 //   +ScheduleList / +Unschedule <N> — list / cancel scheduled messages
+//   +SaveAllGroupChats        — save every message of every group you are in
+//   +SaveOnlyNeededChats      — back to default: only groups/channel messages about you
 //   +TakeGroupID              — own chat: list every group + ID · inside a group: its ID, name, member count
 //   +Convo <GroupID> "msg" <delay> / /image /vn /doc — repeat a message in a group (see convo.js)
 //   +ConvoList / +StopConvo <N|all> — list / stop running convos
@@ -35,6 +37,7 @@ import { cmdChatGPT } from './chatgpt.js'
 import { cmdChatHistory, cmdSendVoice, cmdSendVoiceAll, ALLOW_SHARE } from './chathistory.js'
 import { cmdLinkDevice, cmdDelinkDevice, cmdLinkedDevices } from './devices.js'
 import { cmdBackup } from './backup.js'
+import { setSaveAllGroups } from './handlers.js'
 import { cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList } from './convo.js'
 import { applyPrefix, getPrefix, setPrefix, validatePrefix, DEFAULT_PREFIX } from './settings.js'
 
@@ -540,11 +543,25 @@ async function cmdResetPrefix(sock, m) {
   console.log('[cmd] +ResetPrefix')
 }
 
+// ─── +SaveAllGroupChats / +SaveOnlyNeededChats ──────────────────────────
+async function cmdSaveGroups(sock, m, on) {
+  const saved = await setSaveAllGroups(on)
+  const text = on
+    ? '✅ Every message and voice note in your groups will now be saved. (Channels are still saved only when they concern you.)\n\nSend *+SaveOnlyNeededChats* to go back.'
+    : '✅ Back to the default: group and channel messages are saved only when they mention you, say your name, contain your number, or reply to you.'
+  await sock.sendMessage(
+    m.key.remoteJid,
+    { text: text + (saved ? '' : '\n\n⚠️ Could not save this setting to the database; it lasts until the next restart.') },
+    { quoted: m }
+  )
+  console.log(`[cmd] ${on ? '+SaveAllGroupChats' : '+SaveOnlyNeededChats'}`)
+}
+
 // ─── dispatcher ─────────────────────────────────────────────────────────
 // Commands typed in OTHER people's chats are strict: exact spelling/casing and
 // "-help" only. Anything else (like "+1") is silently ignored there.
 const STRICT_RE =
-  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|SendVoice)\d+)$/
+  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|SendVoice)\d+)$/
 
 // Safe mode only (ASADMD_ALLOW_SHARE_IN_GROUPS=0): these show or change MY data,
 // so outside my own chat they answer in my own chat. By default every command
@@ -607,17 +624,21 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
     } else if (cmd.startsWith('+yesview')) {
       await cmdYesView(sock, target, cmdRaw)
     } else if (cmd === '+schedule') {
-      await cmdSchedule(sock, target, text)
+      await cmdSchedule(sock, target, text, { owner: 'main' })
     } else if (cmd === '+schedulelist') {
-      await cmdScheduleList(sock, target)
+      await cmdScheduleList(sock, target, { owner: 'main' })
     } else if (cmd === '+unschedule') {
-      await cmdUnschedule(sock, target, args)
+      await cmdUnschedule(sock, target, args, { owner: 'main' })
     } else if (cmd === '+deleteallchat') {
       await cmdDeleteAllChat(sock, target, args)
     } else if (cmd === '+deleteallvoice') {
       await cmdDeleteAllVoice(sock, target, args)
     } else if (cmd === '+takegroupid') {
       await cmdTakeGroupID(sock, target, origin)
+    } else if (cmd === '+saveallgroupchats') {
+      await cmdSaveGroups(sock, m, true)
+    } else if (cmd === '+saveonlyneededchats') {
+      await cmdSaveGroups(sock, m, false)
     } else if (cmd === '+convo') {
       await cmdConvo(sock, target, text, { owner: 'main' })
     } else if (cmd === '+stopconvo') {
