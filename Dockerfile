@@ -18,8 +18,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # WhatsApp Agents bot (ChatGPT on WhatsApp) lives in its own virtualenv
 COPY whatsapp-bot/ whatsapp-bot/
 RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir requests \
     && if [ -f whatsapp-bot/requirements.txt ]; then /opt/venv/bin/pip install --no-cache-dir -r whatsapp-bot/requirements.txt; \
-       else echo "WARNING: whatsapp-bot/requirements.txt missing - WhatsApp agent bot will not start"; fi
+       else echo "WARNING: whatsapp-bot/requirements.txt missing - trying plain whagent"; /opt/venv/bin/pip install --no-cache-dir whagent || echo "WARNING: whagent could not be installed"; fi
 COPY . .
 COPY --from=nodedeps /app/asad-md/node_modules ./asad-md/node_modules
 RUN chmod +x start.sh
