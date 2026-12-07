@@ -6,7 +6,8 @@
 APP="${APP_DIR:-/app}"
 STOP_FILE=/tmp/asadmd.stopping
 PID_FILE=/tmp/asadmd-node.pid
-rm -f "$STOP_FILE" "$PID_FILE"
+WA_PID_FILE=/tmp/wabot.pid
+rm -f "$STOP_FILE" "$PID_FILE" "$WA_PID_FILE"
 
 # Asad MD runs in the background and auto-restarts; it can never take Flask down.
 (
@@ -23,6 +24,27 @@ rm -f "$STOP_FILE" "$PID_FILE"
 ) &
 BOT_LOOP=$!
 
+# WhatsApp Agents bot (ChatGPT on WhatsApp). Starts only if a WA_AGENT_TOKEN* variable
+# is set in Render; auto-restarts; can never take Flask or Asad MD down.
+WA_LOOP=""
+if env | grep -q '^WA_AGENT_TOKEN'; then
+  (
+    cd "$APP/whatsapp-bot" || exit 1
+    while [ ! -f "$STOP_FILE" ]; do
+      EMBEDDED_BOT=1 /opt/venv/bin/python bot.py &
+      echo $! > "$WA_PID_FILE"
+      wait $!
+      code=$?
+      [ -f "$STOP_FILE" ] && break
+      echo "[start.sh] WhatsApp agent bot exited (code $code), restarting in 10s"
+      sleep 10
+    done
+  ) &
+  WA_LOOP=$!
+else
+  echo "[start.sh] no WA_AGENT_TOKEN set - WhatsApp agent bot not started"
+fi
+
 cd "$APP" || exit 1
 gunicorn app:app --bind 0.0.0.0:${PORT:-10000} --workers 1 --threads 8 --timeout 120 &
 WEB=$!
@@ -30,6 +52,7 @@ WEB=$!
 stop_bot() {
   touch "$STOP_FILE"
   if [ -f "$PID_FILE" ]; then kill -TERM "$(cat "$PID_FILE")" 2>/dev/null; fi
+  if [ -f "$WA_PID_FILE" ]; then kill -TERM "$(cat "$WA_PID_FILE")" 2>/dev/null; fi
   i=0
   while kill -0 "$BOT_LOOP" 2>/dev/null && [ "$i" -lt 22 ]; do sleep 1; i=$((i + 1)); done
 }

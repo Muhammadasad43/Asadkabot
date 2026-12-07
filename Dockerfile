@@ -1,4 +1,4 @@
-# One container, two processes: Flask (public, $PORT) + Asad MD (background)
+# One container: Flask (public, $PORT) + Asad MD + WhatsApp Agents bot (background)
 FROM node:22-slim AS nodedeps
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -15,6 +15,11 @@ ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# WhatsApp Agents bot (ChatGPT on WhatsApp) lives in its own virtualenv
+COPY whatsapp-bot/ whatsapp-bot/
+RUN python3 -m venv /opt/venv \
+    && if [ -f whatsapp-bot/requirements.txt ]; then /opt/venv/bin/pip install --no-cache-dir -r whatsapp-bot/requirements.txt; \
+       else echo "WARNING: whatsapp-bot/requirements.txt missing - WhatsApp agent bot will not start"; fi
 COPY . .
 COPY --from=nodedeps /app/asad-md/node_modules ./asad-md/node_modules
 RUN chmod +x start.sh
