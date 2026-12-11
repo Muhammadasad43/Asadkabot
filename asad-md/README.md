@@ -119,3 +119,9 @@ Environment variables (all optional): `ASADMD_PUBLIC_URL` (Render sets `RENDER_E
 `ASADMD_KEEPALIVE=0` (turn off the self-ping that stops Render's free plan from sleeping).
 
 Voice files live on the server's disk, which Render wipes on every redeploy - so a backup only contains voice notes received since the last deploy.
+
+## Daily Pakistan and world news
+
+Set the `GEMINI_API` environment variable to your Google Gemini API key to receive a concise, Google Search-grounded news briefing in the bot account's own WhatsApp chat every day at **8:00 AM and 10:00 PM Pakistan Standard Time (UTC+5)**. The digest covers major Pakistan and world headlines and includes source links; it is a highlights briefing, not every published story.
+
+The bot rotates through available Gemini Flash models and retries rate limits and temporary failures. It records briefing deliveries in PostgreSQL. If WhatsApp or the service is offline at a scheduled time, it can send the briefing after reconnecting within six hours. Configure `GEMINI_API` in Render's environment variables; never commit the key to the repository.

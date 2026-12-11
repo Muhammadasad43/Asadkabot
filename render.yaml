@@ -15,6 +15,8 @@ services:
         sync: false
       - key: ASADMD_PHONE_NUMBER
         sync: false
+      - key: GEMINI_API
+        sync: false
       # WhatsApp Agents bot (ChatGPT on WhatsApp)
       - key: WA_AGENT_TOKEN
         sync: false

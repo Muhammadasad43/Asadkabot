@@ -35,6 +35,7 @@ import { startConvo, consumeConvoUpload } from './convo.js';
 import { loadSettings, toCanonical } from './settings.js';
 import { backupRouter, BACKUP_PORT } from './backup.js';
 import { getLiveWaVersion } from './wa-version.js';
+import { startDailyNews } from './news.js';
 
 // The command prefix is configurable (+ChangePrefix) and lives in settings.js.
 // toCanonical() turns "<prefix>Command" into "+Command" so commands.js stays unchanged.
@@ -462,6 +463,7 @@ process.on('SIGTERM', async () => {
 startHealthServer();
 warmDb();
 startScheduler(() => currentSock);
+startDailyNews(() => currentSock);
 startConvo({ getMainSock: () => currentSock, getDeviceSock });
 start().catch((e) => {
   console.error('[Asad MD] Fatal error while starting:', e);

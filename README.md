@@ -9,6 +9,7 @@ The project is designed to run as a single Docker container on Render or another
 - **Web AI chat** powered by Groq, Pollinations, Cerebras, and image generation
 - **Streaming responses** for text and image generation
 - **WhatsApp message archiving** through the Asad MD Baileys bot
+- **Twice-daily Pakistan and world news briefings** delivered to your own WhatsApp chat using Gemini with Google Search grounding
 - **PostgreSQL-backed WhatsApp sessions and archive storage**
 - **Self-chat commands** for viewing, backing up, scheduling, and managing captured messages
 - **Linked WhatsApp devices** with per-device scoped access
@@ -132,6 +133,7 @@ Additional Pollinations keys may be loaded as environment variables whose names 
 | `ASADMD_DB_FLUSH_SECONDS` | Optional | Database flush interval |
 | `ASADMD_ALLOW_SHARE_IN_GROUPS` | Optional | Set to `0` for safe mode |
 | `ASADMD_CHATGPT_MODEL` | Optional | Model used by Asad MD chat commands |
+| `GEMINI_API` | Optional | Google Gemini API key; enables grounded news briefings at 8 AM and 10 PM Pakistan Standard Time |
 | `ASADMD_LOG_LEVEL` | Optional | Set to `debug` for debug logging |
 | `ASADMD_VERBOSE` | Optional | Set to `1` to retain verbose event output |
 
@@ -157,6 +159,7 @@ docker run --rm -p 10000:10000 \
   -e PORT=10000 \
   -e DATABASE_URL='postgresql://user:password@host/database' \
   -e ASADMD_PHONE_NUMBER='923001234567' \
+  -e GEMINI_API='your-gemini-api-key' \
   -e GROQ_API_KEY='your-groq-key' \
   -e POLLINATIONS_API_KEY='your-pollinations-key' \
   asadkabot
@@ -183,6 +186,12 @@ The session and archive are stored in PostgreSQL. The container also creates a l
 The included `render.yaml` describes the default web service and environment variables.
 
 Keep the WhatsApp Linked Devices session running from only one deployment. Running multiple copies with the same session can cause repeated reconnects or logouts.
+
+### Daily news on WhatsApp
+
+Set `GEMINI_API` in the service environment to enable a concise Pakistan and world news digest at **8:00 AM and 10:00 PM PKT**. The briefing is sent to the WhatsApp account's own chat, uses Gemini with Google Search grounding, and includes source links. It retries alternate Flash models and rate-limited requests, and records each delivery in PostgreSQL so ordinary restarts do not send the same briefing again. If the bot is offline at a scheduled time, it can send that briefing when it reconnects within six hours.
+
+The digest highlights major current stories; it cannot include literally every news report. Add `GEMINI_API` to the Asad MD environment in Render (the `render.yaml` declares it as a secret input).
 
 ## Run locally
 
