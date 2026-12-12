@@ -141,7 +141,7 @@ async function discoverModels(apiKey) {
   return FALLBACK_MODELS
 }
 
-async function generateWithGemini(prompt) {
+async function generateWithGeminiLegacy(prompt) {
   const apiKey = (process.env.GEMINI_API || '').trim()
   if (!apiKey) throw new Error('GEMINI_API is not configured')
 
@@ -234,6 +234,144 @@ async function generateWithGemini(prompt) {
   }
   const summary = [...allErrors].slice(0, 6).map(([m, e]) => `${m}: ${e}`).join(' | ')
   throw new Error(`Gemini retries exhausted, ${allErrors.size} models tried (${summary || lastError})`)
+}
+
+
+// ─── news source: free RSS feeds (+ optional free AI summary) ─────────
+// No Gemini needed. Headlines come from RSS feeds; if a free AI key exists
+// (POLLINATIONS_API_KEY / GROQ_API_KEY / CEREBRAS_API_KEY, or Pollinations with no key)
+// it only rewrites those headlines into a tidy briefing. If the AI fails, plain headlines are sent.
+const FEEDS = {
+  Pakistan: [
+    ['Dawn', 'https://www.dawn.com/feeds/home'],
+    ['Express Tribune', 'https://tribune.com.pk/feed/home'],
+    ['Google News', 'https://news.google.com/rss/search?q=Pakistan+when:1d&hl=en-PK&gl=PK&ceid=PK:en'],
+    ['Geo', 'https://www.geo.tv/rss/1/1'],
+  ],
+  World: [
+    ['BBC', 'https://feeds.bbci.co.uk/news/world/rss.xml'],
+    ['Al Jazeera', 'https://www.aljazeera.com/xml/rss/all.xml'],
+    ['Google News', 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-PK&gl=PK&ceid=PK:en'],
+  ],
+}
+
+const decodeXml = (t) => String(t || '')
+  .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+  .replace(/<[^>]+>/g, ' ')
+  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'")
+  .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+  .replace(/&amp;/g, '&')
+  .replace(/<[^>]+>/g, ' ')
+  .replace(/\s+/g, ' ').trim()
+
+function parseRss(xml, source) {
+  const items = []
+  for (const block of String(xml).match(/<item[\s>][\s\S]*?<\/item>/g) || []) {
+    const tag = (name) => (block.match(new RegExp(`<${name}[^>]*>([\\s\\S]*?)</${name}>`)) || [])[1]
+    const title = decodeXml(tag('title')).replace(/\s+-\s+[^-]{2,40}$/, '')
+    if (!title) continue
+    const time = Date.parse(decodeXml(tag('pubDate'))) || 0
+    let summary = decodeXml(tag('description'))
+    if (summary.toLowerCase().startsWith(title.toLowerCase().slice(0, 30))) summary = ''
+    items.push({ title, summary: summary.slice(0, 220), time, source })
+  }
+  return items
+}
+
+async function fetchFeed([source, url]) {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AsadMD-news/1.0)', Accept: 'application/rss+xml, application/xml, text/xml, */*' },
+    signal: AbortSignal.timeout(20_000),
+  })
+  if (!res.ok) throw new Error(`${source} HTTP ${res.status}`)
+  return parseRss(await res.text(), source)
+}
+
+async function collectNews() {
+  const sections = {}
+  const notes = []
+  for (const [section, feeds] of Object.entries(FEEDS)) {
+    const results = await Promise.allSettled(feeds.map(fetchFeed))
+    const all = []
+    results.forEach((r, i) => {
+      if (r.status === 'fulfilled') all.push(r.value.slice(0, 15))
+      else notes.push(`${feeds[i][0]}: ${r.reason?.message || r.reason}`)
+    })
+    // round-robin across sources so one outlet does not dominate; newest first inside each
+    const picked = []
+    const seen = new Set()
+    const cutoff = Date.now() - 48 * 3600_000
+    for (let i = 0; i < 15 && picked.length < 7; i++) {
+      for (const list of all) {
+        const it = list[i]
+        if (!it || (it.time && it.time < cutoff)) continue
+        const k = it.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').slice(0, 40)
+        if (seen.has(k)) continue
+        seen.add(k)
+        picked.push(it)
+        if (picked.length >= 7) break
+      }
+    }
+    sections[section] = picked
+  }
+  if (!sections.Pakistan.length && !sections.World.length) {
+    throw new Error(`no news feed could be read (${notes.slice(0, 4).join(' | ') || 'empty'})`)
+  }
+  return sections
+}
+
+function plainBriefing(sections) {
+  const lines = []
+  for (const [section, items] of Object.entries(sections)) {
+    if (!items.length) continue
+    lines.push(`*${section === 'Pakistan' ? '🇵🇰 Pakistan' : '🌍 World'}*`)
+    for (const it of items) {
+      lines.push(`• *${it.title}*${it.summary ? `\n  ${it.summary.slice(0, 160)}` : ''} _(${it.source})_`)
+    }
+    lines.push('')
+  }
+  return lines.join('\n').trim()
+}
+
+async function aiSummarise(sections) {
+  const material = Object.entries(sections).map(([sec, items]) =>
+    `${sec.toUpperCase()}:\n` + items.map((it, i) => `${i + 1}. ${it.title}${it.summary ? ` — ${it.summary}` : ''} [${it.source}]`).join('\n')
+  ).join('\n\n')
+  const prompt = [
+    'Write a concise news briefing for a reader in Pakistan using ONLY the headlines below. Do not add facts that are not in them.',
+    'Two sections: "🇵🇰 Pakistan" and "🌍 World". For each item: a short bold headline (WhatsApp *bold*) and one short sentence. Skip duplicates. Plain text, no links, under 2500 characters.',
+    '', material,
+  ].join('\n')
+
+  const providers = []
+  const polKey = (process.env.POLLINATIONS_API_KEY || '').trim()
+  if (process.env.GROQ_API_KEY) providers.push(['groq', 'https://api.groq.com/openai/v1/chat/completions', process.env.GROQ_API_KEY.trim(), 'llama-3.3-70b-versatile'])
+  if (process.env.CEREBRAS_API_KEY) providers.push(['cerebras', 'https://api.cerebras.ai/v1/chat/completions', process.env.CEREBRAS_API_KEY.trim(), 'llama-3.3-70b'])
+  providers.push(['pollinations', 'https://text.pollinations.ai/openai', polKey, 'openai'])
+  for (const [name, url, key, model] of providers) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+        body: JSON.stringify({ model, temperature: 0.2, messages: [{ role: 'user', content: prompt }] }),
+        signal: AbortSignal.timeout(45_000),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const text = (await res.json())?.choices?.[0]?.message?.content?.trim()
+      if (text && text.length > 300) return text
+      throw new Error('empty answer')
+    } catch (error) {
+      console.log(`[news] AI summary via ${name} failed: ${error?.message || error}`)
+    }
+  }
+  return null
+}
+
+// drop-in replacement for the old Gemini call: returns { text, sources }
+async function generateWithGemini() {
+  const sections = await collectNews()
+  const text = (await aiSummarise(sections)) || plainBriefing(sections)
+  return { text, sources: [] }
 }
 
 function buildNewsPrompt() {
@@ -462,11 +600,6 @@ async function bootBriefing(getSock) {
 }
 
 export function startDailyNews(getSock) {
-  if (!(process.env.GEMINI_API || '').trim()) {
-    console.log('[news] disabled: GEMINI_API is not configured')
-    return
-  }
-
   let started = false
   const tick = async () => {
     try {
