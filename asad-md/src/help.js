@@ -131,12 +131,41 @@ export const COMMANDS = {
   },
   takegroupid: {
     name: '+TakeGroupID',
-    short: 'Lists every group you’re in with its numeric group ID.',
+    short: 'Lists every group you’re in with its ID (inside a group: that group’s ID).',
     help:
       '*📌 +TakeGroupID*\n' +
-      'Lists every group you’re currently a participant of, with each one’s numeric WhatsApp ID.\n' +
-      'Only works in your own chat.\n\n' +
-      '*Usage:*\n```+TakeGroupID```',
+      'In your own chat: lists every group you’re in, with each one’s numeric WhatsApp ID.\n' +
+      'Inside a group: shows that group’s ID, name and member count.\n\n' +
+      '*Usage:*\n```+TakeGroupID```\n\n' +
+      '*Related:* +Convo',
+  },
+  convo: {
+    name: '+Convo <GroupID> "message" <delay>',
+    short: 'Repeats a message / image / voice note / file in a group every few seconds or minutes.',
+    help:
+      '*📌 +Convo*\n' +
+      'Sends the same thing into a group again and again, with the delay you choose. The first one goes out right away.\n' +
+      'Get the GroupID with +TakeGroupID. For /image, /vn and /doc the bot asks you to send the file next (send *cancel* to abort).\n' +
+      'Delay units: ms, s, min (or m), h — e.g. 1000ms, 3.2s, 3min, 1h. Minimum 1 second.\n\n' +
+      '*Usage:*\n```+Convo <GroupID> "message" <delay>```\n```+Convo <GroupID> /image <delay>```\n```+Convo <GroupID> /vn <delay>```\n```+Convo <GroupID> /doc <delay>```\n\n' +
+      '*Examples:*\n```+Convo 120363012345678901 "Good morning" 30min```\n```+Convo 120363012345678901 /vn 5s```\n\n' +
+      '*Related:* +ConvoList, +StopConvo, +TakeGroupID',
+  },
+  convolist: {
+    name: '+ConvoList',
+    short: 'Shows your running convos.',
+    help:
+      '*📌 +ConvoList*\n' +
+      'Lists every convo that is running now: number, group, what it sends, delay and how many were sent.\n\n' +
+      '*Usage:*\n```+ConvoList```',
+  },
+  stopconvo: {
+    name: '+StopConvo <number|all>',
+    short: 'Stops one convo, or all of them.',
+    help:
+      '*📌 +StopConvo*\n' +
+      'Stops a running convo. Find its number with +ConvoList. With only one running, the number can be left out.\n\n' +
+      '*Usage:*\n```+StopConvo <number>```\n```+StopConvo all```',
   },
   newstime: {
     name: '+NewsTime [times]',
