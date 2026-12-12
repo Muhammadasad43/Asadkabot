@@ -151,6 +151,7 @@ async function generateWithGemini(prompt) {
   let attempts = 0
   let waitedMs = 0
   let lastError = 'no response'
+  const allErrors = new Map()
 
   while (attempts < MAX_ATTEMPTS) {
     const now = Date.now()
@@ -192,6 +193,7 @@ async function generateWithGemini(prompt) {
           try { return JSON.parse(body)?.error?.message || body } catch { return body }
         })()
         lastError = `${ready} HTTP ${res.status}: ${String(message).slice(0, 200)}`
+        allErrors.set(ready, `HTTP ${res.status} ${String(message).replace(/For more information.*$/s, '').slice(0, 90)}`)
 
         if (res.status === 401 || res.status === 403 || (res.status === 400 && /API key/i.test(body))) {
           throw new Error(`Gemini API key rejected: ${lastError}`)
@@ -230,7 +232,8 @@ async function generateWithGemini(prompt) {
       modelState.set(ready, { cooldownUntil: Date.now() + 90_000, error: lastError })
     }
   }
-  throw new Error(`Gemini retries exhausted (${lastError})`)
+  const summary = [...allErrors].slice(0, 6).map(([m, e]) => `${m}: ${e}`).join(' | ')
+  throw new Error(`Gemini retries exhausted, ${allErrors.size} models tried (${summary || lastError})`)
 }
 
 function buildNewsPrompt() {
