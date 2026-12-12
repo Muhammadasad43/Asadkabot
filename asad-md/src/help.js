@@ -138,6 +138,27 @@ export const COMMANDS = {
       'Only works in your own chat.\n\n' +
       '*Usage:*\n```+TakeGroupID```',
   },
+  newstime: {
+    name: '+NewsTime [times]',
+    short: 'Shows or changes when the daily Pakistan & world news arrives.',
+    help:
+      '*📌 +NewsTime*\n' +
+      'The bot sends a Pakistan & world news briefing to your own chat at set times (Pakistan time).\n' +
+      'Without anything after it, it shows the current times. Times can be like 8am, 10pm, 7:30am or 21:00 — up to 6 per day.\n' +
+      'Times that already passed today are not sent late.\n\n' +
+      '*Usage:*\n```+NewsTime```\n```+NewsTime <time> <time> ...```\n```+NewsTime off```\n```+NewsTime default```\n\n' +
+      '*Examples:*\n```+NewsTime 7am 1pm 9pm```\n```+NewsTime 8am 10pm```\n\n' +
+      '*Related:* +NewsNow',
+  },
+  newsnow: {
+    name: '+NewsNow',
+    short: 'Sends the news briefing right now.',
+    help:
+      '*📌 +NewsNow*\n' +
+      'Builds the Pakistan & world news briefing right now and sends it to this chat. It can take up to a minute.\n' +
+      'If it fails, you get the exact reason.\n\n' +
+      '*Usage:*\n```+NewsNow```',
+  },
   linkdevice: {
     name: '+LinkDevice <number>',
     short: 'Links someone else\u2019s own WhatsApp as a separate, scoped device.',

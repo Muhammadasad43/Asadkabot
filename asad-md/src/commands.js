@@ -14,6 +14,8 @@
 //   +TakeGroupID              — own chat: list every group + ID · inside a group: its ID, name, member count
 //   +Convo <GroupID> "msg" <delay> / /image /vn /doc — repeat a message in a group (see convo.js)
 //   +ConvoList / +StopConvo <N|all> — list / stop running convos
+//   +NewsTime [times|off|default] — show / change when the daily news comes (see news.js)
+//   +NewsNow                  — send the news briefing right now
 //   +LinkDevice <num>         — link someone else's own WhatsApp as a scoped device
 //   +DelinkDevice <num>       — unlink a device and erase its saved data
 //   +LinkedDevices            — list currently linked devices
@@ -39,6 +41,7 @@ import { cmdLinkDevice, cmdDelinkDevice, cmdLinkedDevices } from './devices.js'
 import { cmdBackup } from './backup.js'
 import { setSaveAllGroups } from './handlers.js'
 import { cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList } from './convo.js'
+import { cmdNewsTime, cmdNewsNow } from './news.js'
 import { applyPrefix, getPrefix, setPrefix, validatePrefix, DEFAULT_PREFIX } from './settings.js'
 
 let pendingVoiceBatch = null // { voiceList, viewOnceList, chatJid, createdAt }
@@ -645,6 +648,10 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
       await cmdStopConvo(sock, target, args, { owner: 'main' })
     } else if (cmd === '+convolist') {
       await cmdConvoList(sock, target, { owner: 'main' })
+    } else if (cmd === '+newstime') {
+      await cmdNewsTime(sock, m, args)
+    } else if (cmd === '+newsnow') {
+      await cmdNewsNow(sock, m)
     } else if (cmd === '+linkdevice') {
       await cmdLinkDevice(sock, m, args)
     } else if (cmd === '+delinkdevice') {
