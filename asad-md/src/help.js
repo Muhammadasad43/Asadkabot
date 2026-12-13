@@ -167,6 +167,27 @@ export const COMMANDS = {
       'Stops a running convo. Find its number with +ConvoList. With only one running, the number can be left out.\n\n' +
       '*Usage:*\n```+StopConvo <number>```\n```+StopConvo all```',
   },
+  saveallgroupchats: {
+    name: '+SaveAllGroupChats',
+    short: 'Saves every message and voice note of every group you are in.',
+    help:
+      '*📌 +SaveAllGroupChats*\n' +
+      'Turns ON saving of *all* group messages (text, voice notes, media) for every group your main number is in.\n' +
+      'Channels are still saved only when they concern you. The setting stays after restarts.\n' +
+      'Note: busy groups use more database/server space.\n\n' +
+      '*Usage:*\n```+SaveAllGroupChats```\n\n' +
+      '*Related:* +SaveOnlyNeededChats',
+  },
+  saveonlyneededchats: {
+    name: '+SaveOnlyNeededChats',
+    short: 'Default: save group messages only if they mention/reply to you.',
+    help:
+      '*📌 +SaveOnlyNeededChats*\n' +
+      'Back to the default. In groups and channels the bot saves a message only when it @mentions you, says your name, ' +
+      'contains your number, or replies to something you sent.\n\n' +
+      '*Usage:*\n```+SaveOnlyNeededChats```\n\n' +
+      '*Related:* +SaveAllGroupChats',
+  },
   newstime: {
     name: '+NewsTime [times]',
     short: 'Shows or changes when the daily Pakistan & world news arrives.',
