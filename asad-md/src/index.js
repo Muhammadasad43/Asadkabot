@@ -284,6 +284,68 @@ function startHealthServer() {
 let currentSock = null;
 let archiveQueue = Promise.resolve();
 
+// ---------- connection watchdog ----------
+// A WhatsApp socket can go silently dead (no 'close' event): the process looks fine, the
+// agent keeps working, but the main number stops receiving commands. This watchdog pings
+// WhatsApp every 45 s and forces a reconnect when the link does not answer, or when a
+// connection attempt hangs for too long.
+let activeSock = null;
+let connState = 'connecting'; // 'connecting' | 'open' | 'closed'
+let stateSince = Date.now();
+let pingFails = 0;
+let lastReconnectAt = 0;
+const setConnState = (st) => {
+  connState = st;
+  stateSince = Date.now();
+  pingFails = 0;
+};
+
+async function pingWhatsApp(sock) {
+  await Promise.race([
+    sock.query({
+      tag: 'iq',
+      attrs: { to: '@s.whatsapp.net', type: 'get', xmlns: 'w:p' },
+      content: [{ tag: 'ping', attrs: {} }],
+    }),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('ping timeout')), 20_000)),
+  ]);
+}
+
+function startWatchdog() {
+  setInterval(async () => {
+    const s = activeSock;
+    if (!s) return;
+    try {
+      if (connState === 'open') {
+        try {
+          await pingWhatsApp(s);
+          pingFails = 0;
+        } catch (e) {
+          pingFails += 1;
+          console.log(`[watchdog] WhatsApp did not answer (${pingFails}/2): ${e?.message || e}`);
+          if (pingFails >= 2 && s === activeSock) {
+            console.log('[watchdog] connection is dead — reconnecting now');
+            pingFails = 0;
+            s.end(new Error('watchdog: connection lost'));
+          }
+        }
+      } else if (Date.now() - stateSince > 150_000 && Date.now() - lastReconnectAt > 150_000) {
+        console.log(`[watchdog] stuck in "${connState}" for 2.5 min — forcing a new connection`);
+        lastReconnectAt = Date.now();
+        try { s.end(new Error('watchdog: stuck connecting')); } catch { /* ignore */ }
+        // if end() produced no 'close' event, start a fresh socket ourselves
+        setTimeout(() => {
+          if (s === activeSock && connState !== 'open') {
+            start().catch((e) => console.error('[watchdog] restart failed:', e?.message || e));
+          }
+        }, 5000);
+      }
+    } catch (e) {
+      console.log(`[watchdog] error: ${e?.message || e}`);
+    }
+  }, 45_000);
+}
+
 let settingsLoaded = false;
 
 async function start() {
@@ -326,6 +388,8 @@ async function start() {
   });
 
   let pairingRequested = false;
+  activeSock = sock;
+  setConnState('connecting');
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -350,7 +414,10 @@ async function start() {
       }
     }
 
+    if (sock !== activeSock) return; // late event from an old socket: ignore it
+
     if (connection === 'open') {
+      setConnState('open');
       currentSock = sock;
       setMainSock(sock);
       setSchedulerOnline(true);
@@ -361,6 +428,7 @@ async function start() {
     }
 
     if (connection === 'close') {
+      setConnState('closed');
       setSchedulerOnline(false);
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       console.log('[Asad MD] close reason:', lastDisconnect?.error?.message);
@@ -462,6 +530,7 @@ process.on('SIGTERM', async () => {
 
 startHealthServer();
 warmDb();
+startWatchdog();
 startScheduler(() => currentSock);
 startDailyNews(() => currentSock);
 startConvo({ getMainSock: () => currentSock, getDeviceSock });
