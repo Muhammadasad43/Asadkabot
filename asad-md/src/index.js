@@ -293,6 +293,7 @@ let archiveQueue = Promise.resolve();
 const badMac = new Map(); // address -> [timestamps]
 const healedAt = new Map(); // address -> time of last heal
 let healing = false;
+let lastHealAny = 0; // while WhatsApp renegotiates a session, a few decrypt errors are normal
 
 async function deleteSessions(addresses) {
   for (const addr of addresses) {
@@ -323,13 +324,14 @@ console.error = (...args) => {
     const text = args.map((a) => (typeof a === 'string' ? a : a?.stack || a?.message || '')).join(' ');
     if (text.includes('Bad MAC')) {
       const addr = (text.match(/([0-9A-Za-z]+(?:_\d+)?\.\d+) \[as awaitable\]/) || [])[1];
-      if (addr) {
+      if (addr && Date.now() - lastHealAny > 3 * 60_000) {
         const now = Date.now();
         const list = (badMac.get(addr) || []).filter((t) => now - t < 5 * 60_000);
         list.push(now);
         badMac.set(addr, list);
-        if (list.length >= 2 && now - (healedAt.get(addr) || 0) > 10 * 60_000) {
+        if (list.length >= 4 && now - (healedAt.get(addr) || 0) > 10 * 60_000) {
           healedAt.set(addr, now);
+          lastHealAny = now;
           badMac.delete(addr);
           healSessions([addr], `Bad MAC x${list.length}`).catch(() => {});
         }
@@ -359,6 +361,7 @@ async function ownSessionSweep(sock) {
     } catch {
       await dbPool.query(`INSERT INTO asadmd_settings (key, value) VALUES ('session_sweep_v1','1') ON CONFLICT (key) DO UPDATE SET value='1'`);
     }
+    lastHealAny = Date.now();
     console.log('[heal] own-device sessions reset once; reconnecting so they are re-created');
     setTimeout(() => { try { sock.end(new Error('heal: own sessions reset')); } catch { /* ignore */ } }, 1500);
   } catch (e) {
