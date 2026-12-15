@@ -28,7 +28,7 @@ import makeWASocket, {
   proto,
 } from '@whiskeysockets/baileys';
 
-import { warmDb } from './store.js'; // also creates the pool on first import
+import { warmDb, pool as dbPool } from './store.js'; // also creates the pool on first import
 import { usePgAuthState, closePgAuth } from './auth-store.js';
 import { startLinkedDevices, setMainSock, getDeviceSock } from './devices.js';
 import { startConvo, consumeConvoUpload } from './convo.js';
@@ -284,6 +284,88 @@ function startHealthServer() {
 let currentSock = null;
 let archiveQueue = Promise.resolve();
 
+
+// ---------- Signal session self-heal ("Bad MAC") ----------
+// "Session error: Bad MAC" means the encryption session with ONE device is out of sync, so
+// every message from it (for example your phone's commands) is silently dropped, while sending
+// (news, schedules, the agent) still works. Deleting just that session lets WhatsApp set up a
+// fresh one on the next message. libsignal prints the failing address in the error text.
+const badMac = new Map(); // address -> [timestamps]
+const healedAt = new Map(); // address -> time of last heal
+let healing = false;
+
+async function deleteSessions(addresses) {
+  for (const addr of addresses) {
+    try {
+      await dbPool.query('DELETE FROM asadmd_auth WHERE key = $1', [`session:${addr}`]);
+    } catch (e) {
+      console.log(`[heal] could not delete session ${addr}: ${e?.message || e}`);
+    }
+  }
+}
+
+async function healSessions(addresses, why) {
+  if (healing) return;
+  healing = true;
+  try {
+    console.log(`[heal] ${why}: resetting encryption session(s) ${addresses.join(', ')}`);
+    await deleteSessions(addresses);
+    // the running socket keeps sessions in memory: reconnect so it starts clean
+    try { activeSock?.end(new Error('heal: sessions reset')); } catch { /* ignore */ }
+  } finally {
+    setTimeout(() => { healing = false; }, 15_000);
+  }
+}
+
+const origConsoleError = console.error.bind(console);
+console.error = (...args) => {
+  try {
+    const text = args.map((a) => (typeof a === 'string' ? a : a?.stack || a?.message || '')).join(' ');
+    if (text.includes('Bad MAC')) {
+      const addr = (text.match(/([0-9A-Za-z]+(?:_\d+)?\.\d+) \[as awaitable\]/) || [])[1];
+      if (addr) {
+        const now = Date.now();
+        const list = (badMac.get(addr) || []).filter((t) => now - t < 5 * 60_000);
+        list.push(now);
+        badMac.set(addr, list);
+        if (list.length >= 2 && now - (healedAt.get(addr) || 0) > 10 * 60_000) {
+          healedAt.set(addr, now);
+          badMac.delete(addr);
+          healSessions([addr], `Bad MAC x${list.length}`).catch(() => {});
+        }
+      }
+      return; // do not flood the logs with the same stack trace
+    }
+  } catch { /* never break logging */ }
+  origConsoleError(...args);
+};
+
+// One-time sweep after this update: reset the sessions between the bot and YOUR OWN other
+// devices (your phone). They renegotiate automatically. Runs once per installation.
+let sweepTried = false;
+async function ownSessionSweep(sock) {
+  if (sweepTried) return; // at most once per process, even if saving the flag fails
+  sweepTried = true;
+  try {
+    await dbPool.query('CREATE TABLE IF NOT EXISTS asadmd_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)').catch(() => {});
+    const done = await dbPool.query(`SELECT value FROM asadmd_settings WHERE key = 'session_sweep_v1'`).catch(() => ({ rows: [] }));
+    if (done.rows[0]?.value) return;
+    const users = [sock.user?.id, sock.user?.lid].filter(Boolean).map((j) => String(j).split('@')[0].split(':')[0]);
+    for (const u of new Set(users)) {
+      await dbPool.query(`DELETE FROM asadmd_auth WHERE key LIKE $1 OR key LIKE $2`, [`session:${u}.%`, `session:${u}\\_%`]);
+    }
+    try {
+      await dbPool.query(`INSERT INTO asadmd_settings (key, value, updated_at) VALUES ('session_sweep_v1','1',$1) ON CONFLICT (key) DO UPDATE SET value='1'`, [Date.now()]);
+    } catch {
+      await dbPool.query(`INSERT INTO asadmd_settings (key, value) VALUES ('session_sweep_v1','1') ON CONFLICT (key) DO UPDATE SET value='1'`);
+    }
+    console.log('[heal] own-device sessions reset once; reconnecting so they are re-created');
+    setTimeout(() => { try { sock.end(new Error('heal: own sessions reset')); } catch { /* ignore */ } }, 1500);
+  } catch (e) {
+    console.log(`[heal] own-session sweep skipped: ${e?.message || e}`);
+  }
+}
+
 // ---------- connection watchdog ----------
 // A WhatsApp socket can go silently dead (no 'close' event): the process looks fine, the
 // agent keeps working, but the main number stops receiving commands. This watchdog pings
@@ -425,6 +507,7 @@ async function start() {
       const ownJid = jidNormalizedUser(sock.user.id);
       console.log(`[Asad MD] Logged in as ${ownJid}${sock.user.lid ? ` (LID: ${jidNormalizedUser(sock.user.lid)})` : ''}`);
       console.log('[Asad MD] Asad MD is online');
+      ownSessionSweep(sock);
     }
 
     if (connection === 'close') {
