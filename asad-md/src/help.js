@@ -103,6 +103,24 @@ export const COMMANDS = {
       'Type it inside the group or inbox you want summarised. It uses the messages the bot saw since it last started plus saved ones ' +
       '(turn on +SaveAllGroupChats to keep every group message).',
   },
+  autoreply: {
+    name: '+Autoreply <ib|gc> <on|off>',
+    short: 'AI replies for you, in your own typing style, in inboxes and/or groups.',
+    help:
+      '*📌 +Autoreply*\n' +
+      'While you are away, ChatGPT answers *as you*: it copies your typing style from your own messages and follows the chat. ' +
+      'It never sounds like an assistant, and stays silent when a reply needs a real decision from you (money, codes, serious or private things, plans).\n' +
+      'It also stays quiet if you wrote in that chat yourself in the last 2 minutes.\n\n' +
+      '*Usage:*\n' +
+      '```+Autoreply ib on``` — private chats (inboxes) ON\n' +
+      '```+Autoreply ib off```\n' +
+      '```+Autoreply gc on``` — group chats ON, but only when you are @mentioned, replied to or your name is written\n' +
+      '```+Autoreply gc on all``` — groups, every message\n' +
+      '```+Autoreply gc off```\n' +
+      '```+Autoreply here off``` — type inside a chat to leave it out (```here on``` puts it back)\n' +
+      '```+Autoreply status```\n\n' +
+      'Order does not matter: ```+Autoreply on gc``` works too. Answers to this command always come to your own chat.',
+  },
   chathistory: {
     name: '+ChatHistory [number]',
     short: 'Shows saved messages and voice notes of a person (or everyone in your own chat).',

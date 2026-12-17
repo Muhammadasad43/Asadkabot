@@ -36,6 +36,7 @@ import { store } from './store.js'
 import { cmdSchedule, cmdScheduleList, cmdUnschedule, getTimingLabel } from './schedule.js'
 import { welcomeText, helpFor, commandKey, HELP_TOKENS } from './help.js'
 import { cmdChatGPT } from './chatgpt.js'
+import { cmdAutoReply } from './autoreply.js'
 import { cmdChatHistory, cmdSendVoice, cmdSendVoiceAll, ALLOW_SHARE } from './chathistory.js'
 import { cmdLinkDevice, cmdDelinkDevice, cmdLinkedDevices } from './devices.js'
 import { cmdBackup } from './backup.js'
@@ -564,7 +565,7 @@ async function cmdSaveGroups(sock, m, on) {
 // Commands typed in OTHER people's chats are strict: exact spelling/casing and
 // "-help" only. Anything else (like "+1") is silently ignored there.
 const STRICT_RE =
-  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|SendVoice)\d+)$/
+  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|SendVoice)\d+)$/
 
 // Safe mode only (ASADMD_ALLOW_SHARE_IN_GROUPS=0): these show or change MY data,
 // so outside my own chat they answer in my own chat. By default every command
@@ -664,6 +665,8 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
       await cmdChangePrefix(sock, m, args)
     } else if (cmd === '+resetprefix') {
       await cmdResetPrefix(sock, m)
+    } else if (cmd === '+autoreply' || cmd === '+autorepy') {
+      await cmdAutoReply(sock, m, text, { owner: 'main' })
     } else if (cmd === '+chatgpt') {
       await cmdChatGPT(sock, m, text, { owner: 'main', savedRows: () => store.getAll() })
     } else if (cmd === '+chathistory') {

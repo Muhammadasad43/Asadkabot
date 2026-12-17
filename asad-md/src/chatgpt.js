@@ -39,8 +39,8 @@ function loadKeys() {
 }
 
 // ─── text / vision model ───────────────────────────────────────────────
-async function callModel(messages, { timeout = 90_000 } = {}) {
-  const model = process.env.ASADMD_CHATGPT_MODEL || 'openai'
+export async function callModel(messages, { timeout = 90_000, model: modelOverride } = {}) {
+  const model = modelOverride || process.env.ASADMD_CHATGPT_MODEL || 'openai'
   const attempts = [...loadKeys(), null] // null = try without a key as a last resort
   let lastErr = 'no response'
 

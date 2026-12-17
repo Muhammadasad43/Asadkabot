@@ -37,6 +37,7 @@ import { backupRouter, BACKUP_PORT } from './backup.js';
 import { getLiveWaVersion } from './wa-version.js';
 import { startDailyNews } from './news.js';
 import { recordRecent } from './recent.js';
+import { autoreplyObserve } from './autoreply.js';
 
 // The command prefix is configurable (+ChangePrefix) and lives in settings.js.
 // toCanonical() turns "<prefix>Command" into "+Command" so commands.js stays unchanged.
@@ -578,6 +579,9 @@ async function start() {
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type === 'notify' || type === 'append') recordRecent('main', messages); // for +ChatGPT summary
+    if (type === 'notify' || type === 'append') {
+      for (const m of messages) autoreplyObserve('main', sock, m, type); // +Autoreply
+    }
     // 1) Commands FIRST and immediately — they must never wait for archiving
     //    (database writes, voice-note downloads, ...). 'append' is allowed too: right after a
     //    reconnect WhatsApp can deliver your latest messages that way. maybeRunCommand only
