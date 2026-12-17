@@ -86,15 +86,22 @@ export const COMMANDS = {
       '*Example:*\n```+Unschedule 5```',
   },
   chatgpt: {
-    name: '+ChatGPT <question>',
-    short: 'Asks ChatGPT and posts the answer in the same chat.',
+    name: '+ChatGPT <question | generate image of … | summary>',
+    short: 'Asks ChatGPT, draws pictures, reads photos / replied messages and summarises chats.',
     help:
       '*📌 +ChatGPT*\n' +
-      'Asks the OpenAI GPT model (through Pollinations) your question.\n' +
-      'The answer is posted in the chat where you typed the command, marked with 🤖.\n' +
-      'It works in your own chat, in other people’s inboxes, and in groups.\n\n' +
-      '*Usage:*\n```+ChatGPT <question>```\n\n' +
-      '*Examples:*\n```+ChatGPT how to defeat AI```\n```+ChatGPT explain Wi-Fi in 3 lines```',
+      'Asks the OpenAI GPT model. The answer is posted in the chat where you typed the command (marked 🤖). ' +
+      'Works in your own chat, in other people’s inboxes and in groups.\n\n' +
+      '*1) Ask:*\n```+ChatGPT explain Wi-Fi in 3 lines```\n\n' +
+      '*2) Draw a picture:*\n```+ChatGPT generate image of a lion in the snow```\n' +
+      'Words you can use: generate / make / create / draw  +  image / picture / pic / photo / dp / art  +  of <description>.\n\n' +
+      '*3) Reply to a message:* reply to any text (or photo) with ```+ChatGPT``` — or add a question: ```+ChatGPT translate this```. ' +
+      'Replying with ```+ChatGPT generate image of this``` draws that message.\n\n' +
+      '*4) Photos (OCR):* send a photo with ```+ChatGPT``` as its caption, or reply to a photo with it. It reads the text in the photo and answers about it. ' +
+      'Add a question to ask something specific, e.g. ```+ChatGPT what is the total?```\n\n' +
+      '*5) Summary of a chat:*\n```+ChatGPT summary```  (last 150 messages)\n```+ChatGPT summary 50```  (last 50 messages)\n```+ChatGPT summary 6h```  (last 6 hours; also 2d)\n' +
+      'Type it inside the group or inbox you want summarised. It uses the messages the bot saw since it last started plus saved ones ' +
+      '(turn on +SaveAllGroupChats to keep every group message).',
   },
   chathistory: {
     name: '+ChatHistory [number]',

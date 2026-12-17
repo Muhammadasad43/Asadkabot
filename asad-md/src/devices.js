@@ -29,6 +29,8 @@ import { getLiveWaVersion } from './wa-version.js'
 import { normalizePhone, formatPkt, cmdSchedule, cmdScheduleList, cmdUnschedule, purgeSchedulesFor } from './schedule.js'
 import { downloadVoice, downloadViewOnce, labelMedia, unwrapMessage, viewOnceExtension } from './media.js'
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
+import { cmdChatGPT } from './chatgpt.js'
+import { recordRecent } from './recent.js'
 import {
   cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList,
   consumeConvoUpload, purgeConvosFor, CONVO_STRICT_RE,
@@ -402,7 +404,7 @@ const sessions = new Map() // phone -> session
 const deviceSeen = new Set() // handled own-message ids
 // Commands a linked device owner may type in ANY chat or group (exact spelling, "+" prefix).
 const DEVICE_ANYCHAT_RE =
-  /^\+(?:Help|ShowNow|YesVoice\d+|YesView\d+|SetName|SaveAllGroupChats|SaveOnlyNeededChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList|Schedule|ScheduleList|Unschedule)$/
+  /^\+(?:Help|ShowNow|YesVoice\d+|YesView\d+|SetName|SaveAllGroupChats|SaveOnlyNeededChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList|Schedule|ScheduleList|Unschedule|ChatGPT)$/
 // These show or erase the owner's saved data. Safe mode (ASADMD_ALLOW_SHARE_IN_GROUPS=0), same
 // switch as the main number: outside their own chat the answer goes to their own chat instead.
 const DEVICE_PRIVATE_RE = /^\+(?:ShowNow|YesVoice\d+|YesView\d+|DeleteAllChat|DeleteAllVoice)$/
@@ -591,6 +593,7 @@ async function openSocket(session) {
     // 'append' also carries the owner's newest messages right after a reconnect: commands are
     // accepted from it (if fresh), archiving only happens for 'notify'.
     if (type !== 'notify' && type !== 'append') return
+    recordRecent(phone, messages) // short in-memory history for +ChatGPT summary
     if (type === 'notify') await handleDeviceUpsert(phone, sock, session.row, messages)
     for (const m of messages) {
       if (m?.key?.fromMe && m.message) {
@@ -606,8 +609,9 @@ async function openSocket(session) {
         // 1) a file the owner just sent for a pending +Convo /image /vn /doc
         if (await consumeConvoUpload(sock, m, phone).catch(() => false)) continue
 
-        const text = (normalizeMessageContent(m.message)?.conversation ||
-          normalizeMessageContent(m.message)?.extendedTextMessage?.text || '').trim()
+        const _c = normalizeMessageContent(m.message)
+        const text = (_c?.conversation || _c?.extendedTextMessage?.text ||
+          _c?.imageMessage?.caption || _c?.videoMessage?.caption || _c?.documentMessage?.caption || '').trim()
         const mine = new Set([jidNormalizedUser(sock.user?.id), jidNormalizedUser(sock.user?.lid || '')].filter(Boolean))
         const self = [m.key.remoteJid, m.key.remoteJidAlt].filter(Boolean).some((j) => mine.has(jidNormalizedUser(j)))
         const run = (target, cmdText) =>
@@ -886,10 +890,12 @@ async function handleDeviceCommand(phone, sock, m, text) {
       '• `+ConvoList` / `+StopConvo <N|all>` — see / stop your convos\n' +
       '• `+Schedule <number or GroupID> "text" [5:30PM 3-Nov]` (or `/image`, `/vn`, `/doc` instead of the text) — schedule a message\n' +
       '• `+ScheduleList` / `+Unschedule <N>` — see / cancel your scheduled messages\n' +
+      '• `+ChatGPT <question>` — ask ChatGPT. Also: `generate image of …`, `summary` (this chat), reply to a message / photo with `+ChatGPT` (reads text & photos)\n' +
       '• `+Help` — this list\n\n' +
       'In your own chat only you see the replies. In any other chat or group, type the command exactly as shown (capital letters matter) and the reply appears right there. Channels are never saved.'
     )
   }
+  if (cmd === '+chatgpt') return cmdChatGPT(sock, m, text, { owner: phone, savedRows: () => deviceGetAll(phone) })
   if (cmd === '+takegroupid') return cmdTakeGroupID(sock, m, m.key.remoteJid)
   if (cmd === '+schedule') return cmdSchedule(sock, m, text, { owner: phone })
   if (cmd === '+schedulelist') return cmdScheduleList(sock, m, { owner: phone })

@@ -36,6 +36,7 @@ import { loadSettings, toCanonical } from './settings.js';
 import { backupRouter, BACKUP_PORT } from './backup.js';
 import { getLiveWaVersion } from './wa-version.js';
 import { startDailyNews } from './news.js';
+import { recordRecent } from './recent.js';
 
 // The command prefix is configurable (+ChangePrefix) and lives in settings.js.
 // toCanonical() turns "<prefix>Command" into "+Command" so commands.js stays unchanged.
@@ -222,7 +223,15 @@ function isSelfChat(sock, key) {
 
 function getText(message) {
   const content = normalizeMessageContent(message);
-  return content?.conversation ?? content?.extendedTextMessage?.text ?? '';
+  // photos / videos / files can carry a command in their caption (e.g. a photo with +ChatGPT)
+  return (
+    content?.conversation ??
+    content?.extendedTextMessage?.text ??
+    content?.imageMessage?.caption ??
+    content?.videoMessage?.caption ??
+    content?.documentMessage?.caption ??
+    ''
+  );
 }
 
 function toSeconds(ts) {
@@ -568,6 +577,7 @@ async function start() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type === 'notify' || type === 'append') recordRecent('main', messages); // for +ChatGPT summary
     // 1) Commands FIRST and immediately — they must never wait for archiving
     //    (database writes, voice-note downloads, ...). 'append' is allowed too: right after a
     //    reconnect WhatsApp can deliver your latest messages that way. maybeRunCommand only

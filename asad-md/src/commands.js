@@ -665,7 +665,7 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
     } else if (cmd === '+resetprefix') {
       await cmdResetPrefix(sock, m)
     } else if (cmd === '+chatgpt') {
-      await cmdChatGPT(sock, m, text)
+      await cmdChatGPT(sock, m, text, { owner: 'main', savedRows: () => store.getAll() })
     } else if (cmd === '+chathistory') {
       await cmdChatHistory(sock, m, args, cctx)
     } else if (cmd === '+sendvoiceall') {
