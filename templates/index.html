@@ -7,6 +7,7 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#212121">
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
 <style>
 :root{
   --bg:#212121; --sidebar:#171717; --panel:#2f2f2f; --input-bg:#2f2f2f;
@@ -239,7 +240,7 @@ svg{ display:block; }
 #edit-mode-status{ display:none; margin-bottom:8px; }
 .edit-status-inner{ display:flex; align-items:center; justify-content:space-between; background:rgba(59,130,246,.1); border-left:3px solid var(--blue); padding:7px 12px; border-radius:8px; font-size:0.8rem; color:#7db3ff; font-weight:600; }
 .edit-close-btn{ display:flex; align-items:center; cursor:pointer; color:#7db3ff; padding:2px 6px; background:transparent; border:none; }
-.dock-input-wrapper{ position:relative; display:flex; align-items:flex-end; gap:8px; background:var(--input-bg); border:1px solid var(--border-soft); border-radius:26px; padding:9px 9px 9px 18px; }
+.dock-input-wrapper{ position:relative; display:flex; align-items:flex-end; gap:8px; background:var(--input-bg); border:1px solid var(--border-soft); border-radius:26px; padding:9px 9px 9px 9px; }
 .char-count{
   position:absolute; right:14px; bottom:-18px; font-size:0.68rem; color:#666; font-weight:600;
   opacity:0; transition:opacity .2s ease; pointer-events:none; user-select:none;
@@ -256,6 +257,57 @@ textarea::placeholder{ color:#7d7d7d; }
 }
 .action-send-btn:hover{ background:var(--accent-hover); }
 .hint-row{ text-align:center; font-size:0.7rem; color:#5f5f5f; margin-top:8px; }
+
+
+/* ---------- ATTACHMENTS (+ button, tray, picture bubbles) ---------- */
+.attach-wrap{ position:relative; display:flex; align-self:flex-end; flex-shrink:0; }
+.attach-btn{
+  width:36px; height:36px; border-radius:50%; background:transparent; border:1px solid var(--border-soft); color:#d8d8d8;
+  display:flex; align-items:center; justify-content:center; cursor:pointer; transition:background .15s ease, color .15s ease, transform .1s ease;
+}
+.attach-btn:hover{ background:#3a3a3a; color:#fff; }
+.attach-btn:active{ transform:scale(.92); }
+.attach-menu{
+  position:absolute; left:0; bottom:calc(100% + 12px); min-width:210px; background:#2a2a2a; border:1px solid var(--border-soft);
+  border-radius:14px; box-shadow:0 12px 36px rgba(0,0,0,.55); overflow:hidden; z-index:450;
+  opacity:0; pointer-events:none; transform:translateY(6px) scale(.97); transition:all .14s ease;
+}
+.attach-menu.show{ opacity:1; pointer-events:auto; transform:translateY(0) scale(1); }
+.attach-menu button{
+  display:flex; align-items:center; gap:12px; width:100%; background:transparent; border:none; color:#ececec;
+  padding:13px 16px; font-size:0.92rem; font-weight:600; cursor:pointer; text-align:left;
+}
+.attach-menu button:hover{ background:#363636; }
+.attach-menu button svg{ color:#9b9b9b; }
+textarea{ padding-left:4px; }
+
+#attach-tray{ display:none; margin-bottom:10px; background:#262626; border:1px solid var(--border-soft); border-radius:16px; padding:10px 12px; }
+#attach-tray.show{ display:block; }
+.att-row{ display:flex; gap:10px; flex-wrap:wrap; }
+.att-thumb{ position:relative; width:64px; height:64px; }
+.att-thumb img{ width:64px; height:64px; object-fit:cover; border-radius:12px; border:1px solid var(--border-soft); display:block; }
+.att-x{
+  position:absolute; top:-7px; right:-7px; width:22px; height:22px; border-radius:50%; background:#111; color:#fff;
+  border:1px solid #555; display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0;
+}
+.att-x:hover{ background:var(--danger); border-color:var(--danger); }
+.mode-chips{ display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+.mode-chip{
+  display:flex; align-items:center; gap:6px; background:transparent; border:1px solid var(--border-soft); color:#cfcfcf;
+  padding:7px 12px; border-radius:18px; font-size:0.8rem; font-weight:700; cursor:pointer; transition:all .15s ease;
+}
+.mode-chip:hover{ background:#333; color:#fff; }
+.mode-chip.active{ background:rgba(16,163,127,.16); border-color:var(--accent); color:#4fe0b8; }
+.mode-hint{ margin-top:8px; font-size:0.74rem; color:#8a8a8a; }
+
+.user-imgs{ display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; margin-bottom:6px; max-width:78%; }
+.user-imgs img{ width:112px; height:112px; object-fit:cover; border-radius:14px; cursor:pointer; background:#181818; }
+.prompt-used{ margin-top:8px; font-size:0.78rem; color:#8a8a8a; line-height:1.45; max-width:360px; }
+#drop-overlay{
+  display:none; position:fixed; inset:0; z-index:9500; background:rgba(16,163,127,.14); border:3px dashed var(--accent);
+  align-items:center; justify-content:center; font-size:1.2rem; font-weight:800; color:#fff; backdrop-filter:blur(3px); pointer-events:none;
+}
+#drop-overlay.show{ display:flex; }
 
 /* ---------- MODALS ---------- */
 .modal-overlay{ position:fixed; inset:0; background:rgba(0,0,0,.7); backdrop-filter:blur(6px); display:flex; align-items:center; justify-content:center; z-index:5000; opacity:0; pointer-events:none; transition:opacity .2s ease; }
@@ -311,6 +363,7 @@ textarea::placeholder{ color:#7d7d7d; }
 </div>
 
 <div id="toast-notification">Copied to clipboard</div>
+<div id="drop-overlay">Drop images to attach</div>
 
 <div class="sidebar-backdrop" id="sidebar-backdrop" onclick="closeSidebar()"></div>
 
@@ -367,7 +420,17 @@ textarea::placeholder{ color:#7d7d7d; }
           <button class="edit-close-btn" id="edit-close-btn" onclick="cancelEditMode()"></button>
         </div>
       </div>
+      <div id="attach-tray"></div>
       <div class="dock-input-wrapper">
+        <div class="attach-wrap">
+          <button class="attach-btn" id="attach-btn" type="button" title="Add photos" onclick="toggleAttachMenu(event)"></button>
+          <div class="attach-menu" id="attach-menu">
+            <button type="button" id="attach-gallery" onclick="document.getElementById('file-gallery').click()"></button>
+            <button type="button" id="attach-camera" onclick="document.getElementById('file-camera').click()"></button>
+          </div>
+        </div>
+        <input type="file" id="file-gallery" accept="image/*" multiple hidden>
+        <input type="file" id="file-camera" accept="image/*" capture="environment" hidden>
         <textarea id="user-input" rows="1" placeholder="Message Asad AI…" oninput="autoResizeInput(this)"></textarea>
         <button class="action-send-btn" id="send-btn" onclick="sendMessage()"></button>
         <span class="char-count" id="char-count">0</span>
@@ -404,6 +467,10 @@ const ICONS = {
   sparkle: ic('<path d="M12 2.5c.6 2.9 1.3 4.6 2.6 5.9 1.3 1.3 3 2 5.9 2.6-2.9.6-4.6 1.3-5.9 2.6-1.3 1.3-2 3-2.6 5.9-.6-2.9-1.3-4.6-2.6-5.9C8.1 12.3 6.4 11.6 3.5 11c2.9-.6 4.6-1.3 5.9-2.6C10.7 7.1 11.4 5.4 12 2.5Z"/>', 15),
   pencil: ic('<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>', 15),
   kebab: ic('<circle cx="12" cy="5" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="12" cy="19" r="1.4"/>', 16),
+  plus: ic('<path d="M12 5v14M5 12h14"/>', 20),
+  photo: ic('<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.6"/><path d="M21 15.5 16 10l-9.5 9.5"/>', 20),
+  camera: ic('<path d="M4 8h3l1.6-2.4h6.8L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="3.4"/>', 20),
+  eye: ic('<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>', 15),
 };
 
 let currentChatId = null;
@@ -433,6 +500,7 @@ window.onload = function() {
     document.getElementById('welcome-overlay').style.display = 'none';
   }
   loadSessions();
+  initAttachments();
 
   document.getElementById('user-input').addEventListener('keydown', (e) => {
     if(e.key === 'Escape' && editingLogIndex !== null) cancelEditMode();
@@ -445,6 +513,179 @@ window.onload = function() {
     closeAllChatMenus();
   });
 };
+
+/* ================= STORAGE (safe when the browser storage is full) ================= */
+function saveSessions(sessions){
+  const tryWrite = () => { try { localStorage.setItem('asad_sessions', JSON.stringify(sessions)); return true; } catch(e){ return false; } };
+  if (tryWrite()) return true;
+  // full: drop the pictures of the oldest chats first, then the oldest chats themselves
+  const ids = Object.keys(sessions).sort((a,b) => (sessions[a].timestamp||0) - (sessions[b].timestamp||0));
+  for (const id of ids) {
+    (sessions[id].logs || []).forEach(l => {
+      if (l.imgs) { l.text = '[image removed to save space]'; delete l.imgs; delete l.type; }
+      if (l.images) delete l.images;
+    });
+    if (tryWrite()) { showToast('Old pictures were removed to save space'); return true; }
+  }
+  for (const id of ids.slice(0, -1)) { delete sessions[id]; if (tryWrite()) return true; }
+  return false;
+}
+
+/* ================= ACCESS CODE (only when ASADAI_ACCESS_CODE is set on the server) ================= */
+function apiFetch(body){
+  const headers = { 'Content-Type': 'application/json' };
+  try { const c = localStorage.getItem('asadai_code'); if (c) headers['X-Access-Code'] = c; } catch(e) {}
+  return fetch('/chat_stream', { method: 'POST', headers, body: JSON.stringify(body) });
+}
+function askAccessCode(){
+  const c = window.prompt('This chat is private. Enter the access code:');
+  if (c) { try { localStorage.setItem('asadai_code', c.trim()); } catch(e) {} showToast('Code saved. Send your message again.'); }
+}
+
+function renderMarkdown(md){
+  const html = marked.parse(md);
+  return window.DOMPurify ? DOMPurify.sanitize(html) : escapeHtml(md).replace(/\n/g, '<br>');
+}
+
+/* ================= PICTURE ATTACHMENTS ================= */
+const MAX_ATTACH = 4;
+let pendingImages = [];       // [{ full: dataURL (<=1280px), thumb: dataURL (<=220px) }]
+let attachMode = 'ask';       // 'ask' | 'edit' | 'inspire'
+let attachModeChosen = false; // true once the user taps a mode chip
+
+const MODE_INFO = {
+  ask:     { label: 'Ask about it',   icon: () => ICONS.eye,     hint: 'The AI looks at the picture: describe it, read its text (OCR), answer questions.', ph: 'Ask about the image (or leave empty to read and describe it)…' },
+  edit:    { label: 'Edit it',        icon: () => ICONS.pencil,  hint: 'Your picture is changed as you describe, e.g. "make the sky purple", "remove the background".', ph: 'What should I change? e.g. make the sky purple' },
+  inspire: { label: 'New from idea',  icon: () => ICONS.sparkle, hint: 'The AI studies the picture and creates a brand-new image inspired by it.', ph: 'Describe the new image you want (optional)…' },
+};
+
+function initAttachments(){
+  document.getElementById('attach-btn').innerHTML = ICONS.plus;
+  document.getElementById('attach-gallery').innerHTML = ICONS.photo + '<span>Photos &amp; gallery</span>';
+  document.getElementById('attach-camera').innerHTML = ICONS.camera + '<span>Take a photo</span>';
+
+  for (const id of ['file-gallery', 'file-camera']) {
+    document.getElementById(id).addEventListener('change', (e) => { addFiles(e.target.files); e.target.value = ''; });
+  }
+  document.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData && e.clipboardData.files || [])].filter(f => f.type.startsWith('image/'));
+    if (files.length) { e.preventDefault(); addFiles(files); }
+  });
+  const overlay = document.getElementById('drop-overlay');
+  const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+  window.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); overlay.classList.add('show'); } });
+  window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) overlay.classList.remove('show'); });
+  window.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); overlay.classList.remove('show'); addFiles(e.dataTransfer.files);
+  });
+  document.addEventListener('click', (e) => { if (!e.target.closest('.attach-wrap')) closeAttachMenu(); });
+
+  // picture buttons inside chat bubbles (download / open full screen)
+  document.getElementById('chat-box').addEventListener('click', (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const card = el.closest('.img-card');
+    const img = card ? card.querySelector('img') : el;
+    if (!img) return;
+    const full = img.getAttribute('data-full') || img.src;
+    if (el.getAttribute('data-act') === 'dl') downloadImageDirect(full, img.src);
+    else openImageModal(full, img.src);
+  });
+  renderTray();
+}
+
+function toggleAttachMenu(ev){ ev.stopPropagation(); document.getElementById('attach-menu').classList.toggle('show'); }
+function closeAttachMenu(){ const m = document.getElementById('attach-menu'); if (m) m.classList.remove('show'); }
+
+function loadImageFile(file){
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('unreadable image')); };
+    img.src = url;
+  });
+}
+function scaleToDataUrl(img, maxSide, quality){
+  const w0 = img.naturalWidth || img.width, h0 = img.naturalHeight || img.height;
+  const k = Math.min(1, maxSide / Math.max(w0, h0));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w0 * k)); c.height = Math.max(1, Math.round(h0 * k));
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); // transparent PNGs get a white background
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', quality);
+}
+
+async function addFiles(fileList){
+  const files = [...fileList].filter(f => f.type.startsWith('image/'));
+  if (!files.length) { showToast('Please choose an image'); return; }
+  for (const f of files) {
+    if (pendingImages.length >= MAX_ATTACH) { showToast(`Up to ${MAX_ATTACH} images at a time`); break; }
+    try {
+      const img = await loadImageFile(f);
+      pendingImages.push({ full: scaleToDataUrl(img, 1280, 0.86), thumb: scaleToDataUrl(img, 220, 0.6) });
+    } catch(e) { showToast('Could not read that image'); }
+  }
+  refreshDefaultMode();
+  renderTray();
+  closeAttachMenu();
+  const inp = document.getElementById('user-input'); if (inp) inp.focus();
+}
+
+function refreshDefaultMode(){
+  if (!attachModeChosen) attachMode = (selectedModelGlobal === 'image-gen') ? 'edit' : 'ask';
+  renderTray();
+}
+function setAttachMode(m){ attachMode = m; attachModeChosen = true; renderTray(); }
+function removeAttachment(i){
+  pendingImages.splice(i, 1);
+  if (!pendingImages.length) attachModeChosen = false;
+  renderTray();
+}
+function clearAttachments(){ pendingImages = []; attachModeChosen = false; renderTray(); }
+
+function renderTray(){
+  const tray = document.getElementById('attach-tray');
+  const input = document.getElementById('user-input');
+  if (!tray) return;
+  if (!pendingImages.length) {
+    tray.classList.remove('show'); tray.innerHTML = '';
+    if (input) input.placeholder = 'Message Asad AI…';
+    return;
+  }
+  const thumbs = pendingImages.map((p, i) =>
+    `<div class="att-thumb"><img src="${p.thumb}" alt="attached image"><button class="att-x" type="button" title="Remove" onclick="removeAttachment(${i})">${ICONS.close}</button></div>`).join('');
+  const chips = Object.entries(MODE_INFO).map(([key, m]) =>
+    `<button type="button" class="mode-chip ${key === attachMode ? 'active' : ''}" onclick="setAttachMode('${key}')">${m.icon()} ${m.label}</button>`).join('');
+  tray.innerHTML = `<div class="att-row">${thumbs}</div><div class="mode-chips">${chips}</div><div class="mode-hint">${MODE_INFO[attachMode].hint}</div>`;
+  tray.classList.add('show');
+  if (input) input.placeholder = MODE_INFO[attachMode].ph;
+}
+
+// "Edit this image" under a picture in the chat: load it into the tray
+async function editFromBubble(index){
+  const sessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
+  const log = sessions[currentChatId] && sessions[currentChatId].logs[index];
+  const entry = log && log.imgs && log.imgs[0];
+  if (!entry) return;
+  let img = null;
+  for (const url of [entry.full, entry.src]) {
+    if (!url) continue;
+    try {
+      const blob = await (await fetch(url)).blob();
+      img = await loadImageFile(blob);
+      break;
+    } catch(e) { /* expired link: try the saved copy */ }
+  }
+  if (!img) { showToast('Could not load that image'); return; }
+  pendingImages = [{ full: scaleToDataUrl(img, 1280, 0.86), thumb: scaleToDataUrl(img, 220, 0.6) }];
+  attachMode = 'edit'; attachModeChosen = true;
+  renderTray();
+  showToast('Describe how to change this image');
+  const inp = document.getElementById('user-input'); if (inp) inp.focus();
+}
 
 /* ================= MODEL DROPDOWN ================= */
 function groupModelMenu(){
@@ -474,6 +715,7 @@ function toggleDropdown(event) {
 function selectModel(key, name) {
   selectedModelGlobal = key;
   updateModelTriggerLabel();
+  refreshDefaultMode();
   document.querySelectorAll('.model-item').forEach(item => {
     item.classList.toggle('selected', item.getAttribute('data-value') === key);
   });
@@ -592,7 +834,7 @@ function startRename(id){
     const freshSessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
     if(freshSessions[id]){
       freshSessions[id].title = val || 'New chat';
-      localStorage.setItem('asad_sessions', JSON.stringify(freshSessions));
+      saveSessions(freshSessions);
     }
     loadSessions();
   }
@@ -611,7 +853,7 @@ function requestDeleteChat(id){
   openConfirmModal(`Delete "${title}"? This can't be undone.`, () => {
     const freshSessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
     delete freshSessions[id];
-    localStorage.setItem('asad_sessions', JSON.stringify(freshSessions));
+    saveSessions(freshSessions);
     if(currentChatId === id) currentChatId = null;
     loadSessions();
   });
@@ -622,7 +864,7 @@ function createNewChat() {
   const sessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
   const id = 'session_' + Date.now();
   sessions[id] = { title: "New chat", timestamp: Date.now(), logs: [] };
-  localStorage.setItem('asad_sessions', JSON.stringify(sessions));
+  saveSessions(sessions);
   currentChatId = id;
   loadSessions();
   closeSidebar();
@@ -649,7 +891,7 @@ function openClearModal() {
     const sessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
     if(sessions[currentChatId]) {
       sessions[currentChatId].logs = [];
-      localStorage.setItem('asad_sessions', JSON.stringify(sessions));
+      saveSessions(sessions);
       renderActiveLogs();
     }
   });
@@ -676,15 +918,23 @@ function renderActiveLogs() {
   if(!currentChatId || !sessions[currentChatId]) return;
 
   sessions[currentChatId].logs.forEach((log, index) => {
-    appendBubbleToUI(log.sender, log.text, index, log.isEdited);
+    appendBubbleToUI(log, index);
   });
   const scroller = document.getElementById('chat-history-scroll');
   scroller.scrollTop = scroller.scrollHeight;
 }
 
-function appendBubbleToUI(sender, text, index, isEdited) {
+function imageCardHtml(entry) {
+  const full = entry.full ? ` data-full="${entry.full}"` : '';
+  return `<div class="img-card"><button class="img-dl" type="button" data-act="dl">${ICONS.download}</button><img src="${entry.src}"${full} alt="Generated image" data-act="open" /></div>` +
+         (entry.prompt ? `<div class="prompt-used">💡 ${escapeHtml(entry.prompt)}</div>` : '');
+}
+
+function appendBubbleToUI(log, index) {
   const chatBox = document.getElementById('chat-box');
   if(!chatBox) return;
+  const sender = log.sender, text = log.text || '';
+  const isImageLog = !!(log.imgs && log.imgs.length);
   const wrapperDiv = document.createElement('div');
   wrapperDiv.className = `msg-row ${sender === 'User' ? 'user-set' : 'ai-set'}`;
 
@@ -692,15 +942,23 @@ function appendBubbleToUI(sender, text, index, isEdited) {
   let actionHtml = '';
   if (sender === 'User') {
     actionHtml = `<div class="msg-actions"><div class="action-btn" onclick="editUserPrompt(${index})">${ICONS.pencil} Edit</div><div class="action-btn" onclick="copyText('${base64Str}', 'message')">${ICONS.copy} Copy</div></div>`;
+  } else if (isImageLog) {
+    actionHtml = `<div class="msg-actions"><div class="action-btn" onclick="editFromBubble(${index})">${ICONS.pencil} Edit this image</div></div>`;
   } else {
     actionHtml = `<div class="msg-actions"><div class="action-btn" onclick="copyText('${base64Str}', 'response')">${ICONS.copy} Copy</div></div>`;
   }
 
-  let htmlContent = sender === 'User' ? escapeHtml(text) : (text.includes('<div') || text.includes('<img') ? text : marked.parse(text));
-  let editedIndicator = (sender === 'User' && isEdited) ? `<span class="edited-lbl">Edited</span>` : '';
+  let htmlContent;
+  if (sender === 'User') htmlContent = escapeHtml(text);
+  else if (isImageLog) htmlContent = log.imgs.map(imageCardHtml).join('');
+  else if (text.startsWith('<div class="img-card"')) htmlContent = text; // pictures saved by older versions
+  else htmlContent = renderMarkdown(text);
 
   if(sender === 'User'){
-    wrapperDiv.innerHTML = `${editedIndicator}<div class="message user">${htmlContent}</div>${actionHtml}`;
+    const editedIndicator = log.isEdited ? `<span class="edited-lbl">Edited</span>` : '';
+    const pics = (log.images && log.images.length)
+      ? `<div class="user-imgs">${log.images.map(src => `<img src="${src}" alt="attached image" data-act="open">`).join('')}</div>` : '';
+    wrapperDiv.innerHTML = `${editedIndicator}${pics}<div class="message user">${htmlContent}</div>${actionHtml}`;
   } else {
     wrapperDiv.innerHTML = `<div class="ai-row"><div class="avatar">${ICONS.sparkle}</div><div class="message ai">${htmlContent}</div></div>${actionHtml}`;
     attachCodeCopyButtons(wrapperDiv);
@@ -742,56 +1000,70 @@ function showToast(msg){
 }
 
 /* ================= SEND / STREAM ================= */
-function buildHistoryPayload(sessions, text, selectedModel) {
-  let payloadMessages = [];
-  if (editingLogIndex !== null) {
-    for (let i = 0; i < editingLogIndex; i++) {
-      let log = sessions[currentChatId].logs[i];
-      payloadMessages.push({ role: (log.sender === 'User') ? 'user' : 'assistant', content: log.text });
-    }
-    payloadMessages.push({ role: 'user', content: text });
-  } else {
-    sessions[currentChatId].logs.forEach(log => {
-      payloadMessages.push({ role: (log.sender === 'User') ? 'user' : 'assistant', content: log.text });
-    });
+// The history sent to the server is text only. Pictures are described by a short tag.
+function logToContent(log) {
+  if (log.sender === 'User') {
+    const n = (log.images || []).length;
+    return (log.text || '') + (n ? ` [attached ${n} image${n > 1 ? 's' : ''}]` : '');
   }
+  if (log.imgs && log.imgs.length) return '[generated image]' + (log.imgs[0].prompt ? ': ' + log.imgs[0].prompt : '');
+  return String(log.text || '').replace(/<div class="img-card"[\s\S]*?<\/div>/g, '[generated image]');
+}
 
-  let systemPrompt = "You are Asad AI, a helpful assistant built by solo developer Asad.";
-  if (selectedModel.includes("coder")) systemPrompt = "You are Asad AI (Qwen Coder Engine). Provide excellent clean code instructions.";
-  else if (selectedModel.includes("gemini")) systemPrompt = "You are Asad AI running Gemini Core Node. Give advanced strategic answers.";
-
-  payloadMessages.unshift({ role: 'system', content: systemPrompt });
-  return payloadMessages;
+function buildHistoryPayload(sessions, text) {
+  const logs = sessions[currentChatId].logs;
+  // everything before the message being sent (when editing: everything before the edited message)
+  const upTo = (editingLogIndex !== null) ? editingLogIndex : logs.length - 1;
+  const payload = [];
+  for (let i = 0; i < upTo; i++) {
+    const log = logs[i];
+    const c = logToContent(log).trim();
+    if (c) payload.push({ role: (log.sender === 'User') ? 'user' : 'assistant', content: c });
+  }
+  payload.push({ role: 'user', content: text });
+  return payload; // the server adds its own system prompt
 }
 
 function sendMessage() {
   const inputEl = document.getElementById('user-input');
   if(!inputEl) return;
   let text = inputEl.value.trim();
-  let selectedModel = selectedModelGlobal;
-  if (!text) return;
+  const selectedModel = selectedModelGlobal;
+  const imgs = pendingImages.slice();
+  const mode = imgs.length ? attachMode : (selectedModel === 'image-gen' ? 'generate' : 'chat');
+
+  if (!text && !imgs.length) return;
+  if (imgs.length && mode === 'edit' && !text) { showToast('Tell me what to change in the image'); return; }
+  if (!text && imgs.length) text = (mode === 'inspire') ? 'Create a new image inspired by this picture.' : 'Describe this image and read any text in it.';
   if(!currentChatId) createNewChat();
 
   const sessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
   if(!sessions[currentChatId]) return;
 
+  const thumbs = imgs.map(i => i.thumb);
   if (editingLogIndex !== null) {
-    sessions[currentChatId].logs[editingLogIndex].text = text;
-    sessions[currentChatId].logs[editingLogIndex].isEdited = true;
+    const target = sessions[currentChatId].logs[editingLogIndex];
+    target.text = text;
+    target.isEdited = true;
+    if (thumbs.length) target.images = thumbs; else delete target.images;
     sessions[currentChatId].logs.splice(editingLogIndex + 1);
     if(editingLogIndex === 0) sessions[currentChatId].title = text.substring(0, 32);
-    localStorage.setItem('asad_sessions', JSON.stringify(sessions));
+    saveSessions(sessions);
   } else {
     if(sessions[currentChatId].logs.length === 0) sessions[currentChatId].title = text.substring(0, 32);
-    sessions[currentChatId].logs.push({sender: 'User', text: text, isEdited: false});
-    localStorage.setItem('asad_sessions', JSON.stringify(sessions));
+    const entry = {sender: 'User', text: text, isEdited: false};
+    if (thumbs.length) entry.images = thumbs;
+    sessions[currentChatId].logs.push(entry);
+    saveSessions(sessions);
   }
 
-  const structuralHistoryPayload = buildHistoryPayload(sessions, text, selectedModel);
+  const body = { messages: buildHistoryPayload(sessions, text), model: selectedModel };
+  if (imgs.length) { body.images = imgs.map(i => i.full); body.mode = mode; }
   if (editingLogIndex !== null) cancelEditMode();
 
   renderActiveLogs();
   resetInputBox();
+  clearAttachments();
 
   const chatBox = document.getElementById('chat-box');
   const scroller = document.getElementById('chat-history-scroll');
@@ -805,100 +1077,80 @@ function sendMessage() {
   const textNode = wrapperDiv.querySelector('#text-node');
   logZone.innerHTML = `<div class="search-log"><div class="dots"><span></span><span></span><span></span></div></div>`;
 
-  if (selectedModel === 'image-gen') {
-    handleImageGeneration(structuralHistoryPayload, selectedModel, logZone, textNode, scroller);
+  if (mode === 'generate' || mode === 'edit' || mode === 'inspire') {
+    handleImageGeneration(body, mode, logZone, textNode, scroller);
     return;
   }
+  streamChat(body, wrapperDiv, logZone, textNode, scroller);
+}
 
-  fetch('/chat_stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messages: structuralHistoryPayload, model: selectedModel })
-  }).then(response => {
+function streamChat(body, wrapperDiv, logZone, textNode, scroller) {
+  apiFetch(body).then(async (response) => {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
-    let completeAiResponse = "";
-    let firstToken = true;
+    let buf = '', answer = '', errMsg = '', first = true;
 
-    function readChunk() {
-      reader.read().then(({ done, value }) => {
-        if (done) {
-          if(completeAiResponse) {
-            const freshSessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
-            if(freshSessions[currentChatId]) {
-              freshSessions[currentChatId].logs.push({sender: 'Asad AI', text: completeAiResponse});
-              freshSessions[currentChatId].timestamp = Date.now();
-              localStorage.setItem('asad_sessions', JSON.stringify(freshSessions));
-              loadSessions();
-            }
-          }
-          return;
-        }
+    const show = () => {
+      if (first) { logZone.innerHTML = ''; first = false; }
+      textNode.innerHTML = renderMarkdown(answer + (errMsg ? (answer ? '\n\n' : '') + '⚠️ ' + errMsg : ''));
+      attachCodeCopyButtons(wrapperDiv);
+      scroller.scrollTop = scroller.scrollHeight;
+    };
+    const handleLine = (line) => {
+      line = line.trim();
+      if (!line.startsWith('data:')) return;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === '[DONE]' || raw.startsWith('[STATUS')) return;
+      let p; try { p = JSON.parse(raw); } catch(e) { return; }
+      if (p.error) { errMsg = p.error; if (p.auth) askAccessCode(); show(); }
+      else if (p.token) { answer += p.token; show(); }
+    };
 
-        const chunkStr = decoder.decode(value);
-        const lines = chunkStr.split('\n');
-
-        lines.forEach(line => {
-          let cleanLine = line.trim();
-          if (cleanLine.startsWith('data: [STATUS:')) {
-            if(firstToken && logZone) logZone.innerHTML = `<div class="search-log"><div class="dots"><span></span><span></span><span></span></div></div>`;
-          } else if (cleanLine.startsWith('data: ')) {
-            if (cleanLine === "data: [DONE]") return;
-            const rawStr = cleanLine.replace('data: ', '');
-            try {
-              const parsed = JSON.parse(rawStr);
-              if (parsed.token) {
-                if (firstToken) { logZone.innerHTML = ""; firstToken = false; }
-                completeAiResponse += parsed.token;
-              }
-            } catch(e) {
-              if (firstToken) { logZone.innerHTML = ""; firstToken = false; }
-              completeAiResponse += rawStr;
-            }
-
-            if (selectedModelGlobal === 'image-gen' || completeAiResponse.includes('<div') || completeAiResponse.includes('<img')) {
-              textNode.innerHTML = completeAiResponse;
-            } else {
-              textNode.innerHTML = marked.parse(completeAiResponse);
-              attachCodeCopyButtons(wrapperDiv);
-            }
-            scroller.scrollTop = scroller.scrollHeight;
-          }
-        });
-        readChunk();
-      });
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      lines.forEach(handleLine);
     }
-    readChunk();
-  }).catch(() => { if(textNode) textNode.innerHTML = `⚠️ Connection dropped. Please try again.`; });
+    if (buf) handleLine(buf);
+    if (first) { logZone.innerHTML = ''; if (!answer && !errMsg) textNode.innerHTML = '⚠️ No answer came back. Please try again.'; }
+
+    if (answer) {
+      const freshSessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
+      if (freshSessions[currentChatId]) {
+        freshSessions[currentChatId].logs.push({sender: 'Asad AI', text: answer});
+        freshSessions[currentChatId].timestamp = Date.now();
+        saveSessions(freshSessions);
+        loadSessions();
+      }
+    }
+  }).catch(() => { logZone.innerHTML = ''; textNode.innerHTML = `⚠️ Connection dropped. Please try again.`; });
 }
 
-function buildImageCardHtml(imageUrl) {
-  return `<div class="img-card"><button class="img-dl" onclick="downloadImageDirect('${imageUrl}')">${ICONS.download}</button><img src="${imageUrl}" alt="Generated Image" onclick="openImageModal('${imageUrl}')" /></div>`;
-}
-
-function saveAiLogAndRefresh(text) {
+function saveAiImageLog(entry) {
   const freshSessions = JSON.parse(localStorage.getItem('asad_sessions') || '{}');
   if (freshSessions[currentChatId]) {
-    freshSessions[currentChatId].logs.push({ sender: 'Asad AI', text: text });
+    freshSessions[currentChatId].logs.push({ sender: 'Asad AI', text: '[generated image]', type: 'image', imgs: [entry] });
     freshSessions[currentChatId].timestamp = Date.now();
-    localStorage.setItem('asad_sessions', JSON.stringify(freshSessions));
+    saveSessions(freshSessions);
     loadSessions();
   }
 }
 
-/* Simulated 0→100% progress: the /chat_stream call for image-gen just hands
-   back a URL almost instantly — Pollinations generates the image only once
-   the BROWSER requests that URL, and that part has no real progress events
-   to read. So the bar climbs smoothly on its own (slowing as it nears ~92%)
-   and snaps to 100% the instant the image actually finishes loading. */
-function handleImageGeneration(payload, selectedModel, logZone, textNode, scroller) {
+/* Simulated 0->100% progress: the server works on the picture (generate / edit / new-from-idea)
+   and answers when it is finished, but there are no real progress events to read. So the bar
+   climbs smoothly on its own (slowing near ~92%) and snaps to 100% the moment the image is ready. */
+function handleImageGeneration(body, mode, logZone, textNode, scroller) {
+  const label = mode === 'edit' ? 'Editing Image' : (mode === 'inspire' ? 'Creating New Image' : 'Processing Image');
   logZone.innerHTML = '';
   textNode.innerHTML =
     `<div class="img-progress">
        <div class="img-progress-track">
          <div class="img-progress-fill" id="img-prog-fill"></div>
          <div class="img-progress-label">
-           <span id="img-prog-text">Processing Image 0%</span><span class="img-progress-dots"><span>.</span><span>.</span><span>.</span></span>
+           <span id="img-prog-text">${label} 0%</span><span class="img-progress-dots"><span>.</span><span>.</span><span>.</span></span>
          </div>
        </div>
      </div>`;
@@ -908,50 +1160,48 @@ function handleImageGeneration(payload, selectedModel, logZone, textNode, scroll
 
   let percent = 0;
   let finished = false;
+  const slow = mode !== 'generate' ? 0.035 : 0.06; // edits take longer
   const tick = setInterval(() => {
-    percent += (92 - percent) * 0.06 + 0.15;
+    percent += (92 - percent) * slow + 0.1;
     if (percent > 92) percent = 92;
     renderPercent(Math.round(percent));
   }, 150);
 
   function renderPercent(p) {
     if (fillEl) fillEl.style.width = p + '%';
-    if (textEl) textEl.textContent = `Processing Image ${p}%`;
+    if (textEl) textEl.textContent = `${label} ${p}%`;
   }
-
   function fail(msg) {
     if (finished) return;
     finished = true;
     clearInterval(tick);
-    textNode.innerHTML = `⚠️ ${msg || 'Could not generate the image. Please try again.'}`;
+    textNode.innerHTML = `⚠️ ${escapeHtml(msg || 'Could not generate the image. Please try again.')}`;
   }
-
-  function finish(imageUrl) {
+  function finish(entry) {
     if (finished) return;
     finished = true;
     clearInterval(tick);
     renderPercent(100);
     setTimeout(() => {
-      const html = buildImageCardHtml(imageUrl);
-      textNode.innerHTML = html;
-      saveAiLogAndRefresh(html);
+      textNode.innerHTML = imageCardHtml(entry);
+      saveAiImageLog(entry);
       scroller.scrollTop = scroller.scrollHeight;
     }, 350);
   }
 
-  fetch('/chat_stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messages: payload, model: selectedModel })
-  }).then(response => response.text()).then(raw => {
+  apiFetch(body).then(response => response.text()).then(raw => {
     const match = raw.split('\n').find(l => l.trim().startsWith('data: {'));
-    if (!match) throw new Error('no response');
+    if (!match) throw new Error('No response from the server.');
     const parsed = JSON.parse(match.trim().slice(6));
-    if (parsed.error) throw new Error(parsed.error);
-    if (!parsed.image_url) throw new Error('no image URL');
+    if (parsed.error) { if (parsed.auth) askAccessCode(); throw new Error(parsed.error); }
+    if (!parsed.image_url) throw new Error('No image came back.');
 
     const img = new Image();
-    img.onload = () => finish(parsed.image_url);
+    img.onload = () => {
+      let small;
+      try { small = scaleToDataUrl(img, 720, 0.8); } catch(e) { small = parsed.image_url; }
+      finish({ src: small, full: parsed.image_url, prompt: parsed.prompt_used || '' });
+    };
     img.onerror = () => fail('The image could not be loaded.');
     img.src = parsed.image_url;
   }).catch((e) => fail(e && e.message));
@@ -995,27 +1245,32 @@ function attachCodeCopyButtons(container) {
   });
 }
 
-async function downloadImageDirect(imgUrl) {
-  try {
-    const response = await fetch(imgUrl);
-    const blob = await response.blob();
-    const blobUrl = window.URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = blobUrl; link.download = `asadai_${Date.now()}.jpg`;
-    document.body.appendChild(link); link.click(); document.body.removeChild(link);
-    window.URL.revokeObjectURL(blobUrl);
-  } catch (err) {
-    window.open(imgUrl, '_blank');
+async function downloadImageDirect(imgUrl, fallbackUrl) {
+  for (const u of [imgUrl, fallbackUrl]) {
+    if (!u) continue;
+    try {
+      const response = await fetch(u);
+      if (!response.ok) throw new Error('bad status');
+      const blob = await response.blob();
+      const blobUrl = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl; link.download = `asadai_${Date.now()}.jpg`;
+      document.body.appendChild(link); link.click(); document.body.removeChild(link);
+      window.URL.revokeObjectURL(blobUrl);
+      return;
+    } catch (err) { /* try the saved copy */ }
   }
+  window.open(imgUrl, '_blank');
 }
 
-function openImageModal(url) {
+function openImageModal(url, fallbackUrl) {
   const modal = document.getElementById('imageModal');
   const modalImg = document.getElementById('modalImg');
   const downloadBtn = document.getElementById('modalDownloadBtn');
   if(modal && modalImg) {
+    modalImg.onerror = () => { if (fallbackUrl && modalImg.src !== fallbackUrl) modalImg.src = fallbackUrl; };
     modalImg.src = url;
-    if(downloadBtn) downloadBtn.onclick = function() { downloadImageDirect(url); };
+    if(downloadBtn) downloadBtn.onclick = function() { downloadImageDirect(url, fallbackUrl); };
     modal.classList.add('show');
   }
 }

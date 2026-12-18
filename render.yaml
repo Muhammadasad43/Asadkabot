@@ -10,12 +10,12 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: ASADAI_ACCESS_CODE
+        sync: false
       # Asad MD bot
       - key: DATABASE_URL
         sync: false
       - key: ASADMD_PHONE_NUMBER
-        sync: false
-      - key: GEMINI_API
         sync: false
       # WhatsApp Agents bot (ChatGPT on WhatsApp)
       - key: WA_AGENT_TOKEN
