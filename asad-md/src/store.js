@@ -55,7 +55,7 @@ export function warmDb() {
 export const DATA_DIR = process.env.ASADMD_DATA_DIR || path.join(process.cwd(), 'data')
 try { fs.mkdirSync(DATA_DIR, { recursive: true }) } catch { /* reported when writing */ }
 
-const TYPES = new Set(['text', 'voice', 'photo', 'video', 'sticker', 'gif', 'viewonce', 'other', 'call'])
+const TYPES = new Set(['text', 'voice', 'photo', 'video', 'sticker', 'gif', 'viewonce', 'other', 'call', 'reaction'])
 const str = (v) => (v === undefined || v === null ? null : String(v))
 const toMs = (ts) => {
   if (ts && typeof ts.toNumber === 'function') ts = ts.toNumber()

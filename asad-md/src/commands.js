@@ -230,22 +230,43 @@ async function cmdShowNow(sock, m) {
     const key = r.sender_jid || r.sender_name
     let block = blockByKey.get(key)
     if (!block) {
-      block = { sender_name: r.sender_name, groups: [] }
+      block = { sender_name: r.sender_name, groups: [], byId: new Map() }
       blockByKey.set(key, block)
       blocks.push(block)
     }
     const stamp = formatPkt(r.timestamp)
-    const line = displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId)
-    const last = block.groups[block.groups.length - 1]
-    if (last && last.stamp === stamp) last.lines.push(line)
-    else block.groups.push({ stamp, lines: [line] })
+    const pushLine = (text, st) => {
+      const entry = { text, reacts: [] }
+      const last = block.groups[block.groups.length - 1]
+      if (last && last.stamp === st) last.lines.push(entry)
+      else block.groups.push({ stamp: st, lines: [entry] })
+      return entry
+    }
+    if (r.type === 'reaction') {
+      // shown under the message it belongs to:   ↳ 👍 Noman [ 12:59 AM ]
+      const rm = String(r.content || '').match(/^Sent (\S+) reaction to message(?: "([\s\S]*)")?( \(your message\))?$/)
+      const ref = String(r.reason || '').match(/^react:(.+):(\d+)$/)
+      if (rm && ref) {
+        let target = block.byId.get(ref[1])
+        if (!target) {
+          const tts = Number(ref[2]) || r.timestamp
+          target = pushLine(`${rm[2] || 'a message'}${rm[3] || ''}`, formatPkt(tts))
+          block.byId.set(ref[1], target)
+        }
+        target.reacts.push(`   ↳ ${rm[1]} ${r.sender_name} [ ${stamp.split(' ').slice(1).join(' ')} ]`)
+        continue
+      }
+    }
+    const entry = pushLine(displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId), stamp)
+    block.byId.set(r.id, entry)
   }
 
   const groupTexts = blocks.map((b, i) => {
     // Timestamp goes at the end of the FIRST line of each same-minute group;
     // groups are separated by a blank line.
     const parts = b.groups.map((g) => {
-      const [first, ...rest] = g.lines
+      const flat = g.lines.flatMap((e) => [e.text, ...e.reacts])
+      const [first, ...rest] = flat
       return [`${first} [ ${g.stamp} ]`, ...rest].join('\n')
     })
     return `\`[${i + 1}] ${b.sender_name}\`\n\n${parts.join('\n\n')}`

@@ -290,6 +290,7 @@ export async function handleUpsert(sock, messages, type) {
       let msgType
       let content
       let media_path = null
+      let refReason = null // reactions remember which message they belong to
 
       if (viewOnce) {
         const r = labelMedia(m)
@@ -309,16 +310,19 @@ export async function handleUpsert(sock, messages, type) {
         const targetId = inner.reactionMessage.key?.id
         let preview = ''
         let mine = !!inner.reactionMessage.key?.fromMe
+        let targetTs = 0
         const rec = targetId ? await store.getMessageById(targetId) : null
         if (rec) {
+          targetTs = rec.timestamp
           preview = rec.type === 'voice' ? '🎤 voice note' : rec.type === 'photo' ? `🖼️ photo${rec.content && !/^Sent a photo$/.test(rec.content) ? ' ' + rec.content.replace(/^Photo:\s*/, '') : ''}` : String(rec.content || '')
         } else {
           const r = targetId ? findRecentById('main', targetId) : null
-          if (r) { preview = r.text; mine = mine || r.fromMe }
+          if (r) { preview = r.text; mine = mine || r.fromMe; targetTs = r.ts }
         }
         preview = preview.replace(/\s+/g, ' ').trim()
         if (preview.length > 80) preview = preview.slice(0, 80) + '…'
-        msgType = 'other'
+        msgType = 'reaction'
+        if (targetId) refReason = `react:${targetId}:${targetTs || 0}`
         content = `Sent ${emoji} reaction to message` + (preview ? ` "${preview}"` : '') + (mine ? ' (your message)' : '')
       } else if (inner.conversation) {
         msgType = 'text'
@@ -369,7 +373,7 @@ export async function handleUpsert(sock, messages, type) {
         deleted_at: null,
         chat_name,
         chat_kind,
-        reason: reasons.length ? reasons.join(',') : null,
+        reason: refReason || (reasons.length ? reasons.join(',') : null),
         sender_pn,
       })
 
