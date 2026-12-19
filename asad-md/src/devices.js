@@ -38,7 +38,7 @@ import {
 } from './convo.js'
 
 const logger = pino({ level: 'silent' })
-const SEPARATOR = '────────────────────────'
+const SEPARATOR = '                   ─────────'
 
 const MAX_DEVICES = (() => {
   const n = Number(process.env.ASADMD_MAX_DEVICES)

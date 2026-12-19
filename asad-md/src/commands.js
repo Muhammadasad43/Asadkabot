@@ -60,7 +60,7 @@ function sameChat(a, b) {
 
 const BATCH_TTL_MS = 30 * 60 * 1000
 const CONFIRM_TTL_MS = 60 * 1000
-const SEPARATOR = '────────────────────────'
+const SEPARATOR = '                   ─────────'
 // Short centered divider between different people's messages
 const CENTER_LINE = '                    ──────────'
 
@@ -242,20 +242,32 @@ async function cmdShowNow(sock, m) {
       else block.groups.push({ stamp: st, lines: [entry] })
       return entry
     }
-    if (r.type === 'reaction') {
-      // shown under the message it belongs to:   ↳ 👍 Noman [ 12:59 AM ]
-      const rm = String(r.content || '').match(/^Sent (\S+) reaction to message(?: "([\s\S]*)")?( \(your message\))?$/)
+    // reactions are shown under the message they belong to:   ↳ 👍 Noman [ 12:59 AM ]
+    const rm = String(r.content || '').match(/^Sent (\S+) reaction to message(?: "([\s\S]*)")?( \(your message\))?$/)
+    if (rm && (r.type === 'reaction' || r.type === 'other')) {
       const ref = String(r.reason || '').match(/^react:(.+):(\d+)$/)
-      if (rm && ref) {
-        let target = block.byId.get(ref[1])
-        if (!target) {
-          const tts = Number(ref[2]) || r.timestamp
-          target = pushLine(`${rm[2] || 'a message'}${rm[3] || ''}`, formatPkt(tts))
-          block.byId.set(ref[1], target)
+      const label = `${rm[2] || 'a message'}${rm[3] || ''}`
+      let target = null
+      if (ref) {
+        target = block.byId.get(ref[1])
+      } else if (rm[2]) {
+        // saved by an older version (no link to the message): match it by its text
+        const plain = rm[2].replace(/…$/, '')
+        for (let i = block.groups.length - 1; i >= 0 && !target; i--) {
+          const ls = block.groups[i].lines
+          for (let j = ls.length - 1; j >= 0; j--) {
+            const t = ls[j].text
+            if (t === label || t === rm[2] || (plain.length >= 3 && t.startsWith(plain)) ) { target = ls[j]; break }
+          }
         }
-        target.reacts.push(`   ↳ ${rm[1]} ${r.sender_name} [ ${stamp.split(' ').slice(1).join(' ')} ]`)
-        continue
       }
+      if (!target) {
+        const tts = ref ? Number(ref[2]) || r.timestamp : r.timestamp
+        target = pushLine(label, formatPkt(tts))
+        if (ref) block.byId.set(ref[1], target)
+      }
+      target.reacts.push(`   ↳ ${rm[1]} ${r.sender_name} [ ${stamp.split(' ').slice(1).join(' ')} ]`)
+      continue
     }
     const entry = pushLine(displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId), stamp)
     block.byId.set(r.id, entry)
