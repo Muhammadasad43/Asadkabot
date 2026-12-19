@@ -13,10 +13,8 @@
 //
 // Works for the main number (owner "main") and for every linked device (owner = phone).
 
-import fs from 'node:fs'
-import path from 'node:path'
 import { normalizeMessageContent } from '@whiskeysockets/baileys'
-import { pool } from './store.js'
+import { kvGet, kvSet } from './kvlocal.js'
 import { callModel } from './chatgpt.js'
 import { getRecent } from './recent.js'
 
@@ -24,67 +22,7 @@ const userPart = (j) => String(j || '').split('@')[0].split(':')[0]
 const isGroupJid = (jid) => /@g\.us$/.test(jid) || /^120363/.test(jid)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-// ─── storage: database first, local file as a fallback ─────────────────
-// If the database is unavailable (for example its monthly quota is used up) the settings are
-// still kept in ./data-cache/ so they survive a normal reconnect. (Render's free disk is wiped
-// on every deploy/restart-from-sleep, so a working database is still the real fix.)
-const DATA_DIR = process.env.ASADMD_DATA_DIR || './data-cache'
-const fileFor = (key) => path.join(DATA_DIR, key.replace(/[^A-Za-z0-9_-]/g, '_') + '.json')
-function fileGet(key) {
-  try { return fs.readFileSync(fileFor(key), 'utf8') } catch { return null }
-}
-function fileSet(key, value) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true })
-    fs.writeFileSync(fileFor(key), String(value))
-    return true
-  } catch { return false }
-}
-
-let tableReady = false
-async function ensureTable() {
-  if (tableReady) return
-  await pool.query('CREATE TABLE IF NOT EXISTS asadmd_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-  tableReady = true
-}
-async function dbGet(key) {
-  await ensureTable()
-  const r = await pool.query('SELECT value FROM asadmd_settings WHERE key = $1', [key])
-  return r.rows[0]?.value ?? null
-}
-async function dbSet(key, value) {
-  await ensureTable()
-  try {
-    await pool.query(
-      `INSERT INTO asadmd_settings (key, value, updated_at) VALUES ($1, $2, $3)
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-      [key, String(value), Date.now()]
-    )
-  } catch (e) {
-    if (/quota|exceeded|limit/i.test(String(e?.message))) throw e
-    await pool.query(
-      `INSERT INTO asadmd_settings (key, value) VALUES ($1, $2)
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-      [key, String(value)]
-    )
-  }
-}
-// returns the stored text (database preferred, then the local file) or null
-async function kvGet(key) {
-  try {
-    const v = await dbGet(key)
-    if (v != null) return v
-  } catch { /* database down: use the file */ }
-  return fileGet(key)
-}
-// returns 'db' | 'file' | false (where it was saved)
-async function kvSet(key, value) {
-  const onDisk = fileSet(key, value) // always, it costs nothing
-  try { await dbSet(key, value); return 'db' } catch (e) {
-    console.log(`[autoreply] database save failed (${String(e?.message || e).slice(0, 120)})`)
-    return onDisk ? 'file' : false
-  }
-}
+// ─── storage: local first (see kvlocal.js); copied to Neon only at restart/redeploy ───
 
 // ─── settings per owner ────────────────────────────────────────────────
 // { ib: boolean, gc: 'off' | 'directed' | 'all', excluded: [chat user-parts] }
@@ -113,7 +51,7 @@ async function getCfg(owner) {
 async function saveCfg(owner, cfg) {
   cfgCache.set(owner, cfg)
   try {
-    return await kvSet(`autoreply:${owner}`, JSON.stringify(cfg))
+    return (await kvSet(`autoreply:${owner}`, JSON.stringify(cfg))) ? 'local' : false
   } catch (e) {
     console.log(`[autoreply] could not save settings: ${e?.message || e}`)
     return false
@@ -414,9 +352,7 @@ function statusText(cfg) {
 }
 
 function saveNote(saved) {
-  if (saved === 'db') return ''
-  if (saved === 'file') return '\n\n⚠️ The database is not accepting writes (its quota may be used up), so this is kept on the server disk only. It works now and survives reconnects, but is lost when the service is redeployed.'
-  return '\n\n⚠️ Could not save anywhere — it works until the next restart.'
+  return saved ? '' : '\n\n⚠️ Could not save the setting: it works until the next restart.'
 }
 
 const USAGE =

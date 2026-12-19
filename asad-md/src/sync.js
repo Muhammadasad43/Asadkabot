@@ -1,0 +1,113 @@
+// src/sync.js — the only place that decides WHEN Neon is used.
+//
+//   boot      : restore login state, messages and settings from Neon — but only what is missing on
+//               the server disk (after a redeploy the disk is empty; after a plain restart it is not).
+//   shutdown  : (redeploy / restart / Render sleep) copy everything new to Neon.
+//   safety    : a rare extra copy (ASADMD_DB_SYNC_HOURS, default 6, 0 = never) so a sudden crash
+//               loses at most that much.
+//   cleanup   : every 10 minutes, delete the oldest voice/view-once files when the media folder
+//               gets too big or the disk is nearly full (no Neon involved).
+// Normal chatting never touches Neon.
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { restoreMessages, flushMessages, persistMessagesNow, store, syncInfo } from './store.js'
+import { restoreAuth, flushAuth, persistAuthNow } from './auth-local.js'
+import { restoreKv, flushKv, persistKvNow } from './kvlocal.js'
+
+export const bootInfo = { auth: null, messages: null, kv: null }
+
+let bootPromise = null
+export function bootRestore() {
+  if (!bootPromise) {
+    bootPromise = (async () => {
+      const [auth, messages, kv] = await Promise.all([restoreAuth(), restoreMessages(), restoreKv()])
+      Object.assign(bootInfo, { auth, messages, kv })
+      return bootInfo
+    })()
+  }
+  return bootPromise
+}
+
+let flushing = null
+export function flushEverything(reason = 'sync') {
+  if (flushing) return flushing
+  flushing = (async () => {
+    persistAuthNow(); persistMessagesNow(); persistKvNow() // disk first: always safe
+    const res = {}
+    for (const [name, fn] of [['auth', flushAuth], ['messages', flushMessages], ['settings', flushKv]]) {
+      try {
+        res[name] = await fn()
+      } catch (e) {
+        res[name] = { error: String(e?.message || e).slice(0, 160) }
+        syncInfo.failing = true
+        syncInfo.lastError = res[name].error
+      }
+    }
+    if (!Object.values(res).some((r) => r.error)) { syncInfo.failing = false; syncInfo.lastError = null }
+    console.log(`[sync] ${reason}: ${JSON.stringify(res)}`)
+    return res
+  })().finally(() => { flushing = null })
+  return flushing
+}
+
+// ─── media cleanup (oldest first) ──────────────────────────────────────
+const MEDIA_DIRS = ['./media/voice', './media/viewonce']
+const MEDIA_MAX_MB = Number(process.env.ASADMD_MEDIA_MAX_MB) > 0 ? Number(process.env.ASADMD_MEDIA_MAX_MB) : 250
+const MIN_FREE_MB = Number(process.env.ASADMD_MIN_FREE_MB) > 0 ? Number(process.env.ASADMD_MIN_FREE_MB) : 150
+
+function freeMb() {
+  try {
+    const s = fs.statfsSync('.')
+    return (Number(s.bavail) * Number(s.bsize)) / 1048576
+  } catch {
+    return Infinity
+  }
+}
+
+export async function pruneMedia() {
+  try {
+    const files = []
+    for (const dir of MEDIA_DIRS) {
+      let names = []
+      try { names = fs.readdirSync(dir) } catch { continue }
+      for (const n of names) {
+        const p = path.join(dir, n)
+        try {
+          const st = fs.statSync(p)
+          if (st.isFile()) files.push({ p, size: st.size, t: st.mtimeMs })
+        } catch { /* gone */ }
+      }
+    }
+    let total = files.reduce((a, f) => a + f.size, 0)
+    const limit = MEDIA_MAX_MB * 1048576
+    const tooBig = () => total > limit * 0.9
+    const tooFull = () => freeMb() < MIN_FREE_MB
+    if (!(total > limit || tooFull())) return 0
+    files.sort((a, b) => a.t - b.t) // oldest first, one by one
+    let n = 0
+    for (const f of files) {
+      if (!(tooBig() || tooFull())) break
+      try {
+        fs.unlinkSync(f.p)
+        total -= f.size
+        await store.clearMedia(f.p)
+        n++
+      } catch { /* skip */ }
+    }
+    if (n) console.log(`[cleanup] ${n} oldest media files deleted to free space (media now ${(total / 1048576).toFixed(0)} MB)`)
+    return n
+  } catch (e) {
+    console.log(`[cleanup] error: ${e?.message || e}`)
+    return 0
+  }
+}
+
+export function startSync() {
+  const hours = Number(process.env.ASADMD_DB_SYNC_HOURS ?? 6)
+  if (Number.isFinite(hours) && hours > 0) {
+    setInterval(() => flushEverything('safety sync').catch(() => {}), hours * 3_600_000).unref?.()
+  }
+  setInterval(() => pruneMedia().catch(() => {}), 10 * 60_000).unref?.()
+  setTimeout(() => pruneMedia().catch(() => {}), 60_000).unref?.()
+}

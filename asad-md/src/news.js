@@ -7,7 +7,9 @@ const MODEL_CACHE_MS = 6 * 60 * 60 * 1000
 const MAX_WAIT_MS = 10 * 60 * 1000
 const MAX_ATTEMPTS = 12
 const LONG_COOLDOWN_MS = 12 * 60 * 60 * 1000
-const MAX_LATE_MS = 6 * 60 * 60 * 1000
+// A briefing is only sent around its scheduled time (default: up to 10 minutes late), never as a
+// catch-up when the bot connects hours later.
+const MAX_LATE_MS = (Number(process.env.ASADMD_NEWS_LATE_MIN) > 0 ? Number(process.env.ASADMD_NEWS_LATE_MIN) : 10) * 60 * 1000
 const RETRY_AFTER_MS = 5 * 60 * 1000
 const STALE_SEND_MS = 30 * 60 * 1000
 const PKT_OFFSET_MS = 5 * 60 * 60 * 1000
@@ -607,7 +609,7 @@ export function startDailyNews(getSock) {
         await loadNewsSettings()
         await ensureSchema()
         started = true
-        bootBriefing(getSock)
+        // (no briefing on start: only at the scheduled times, or with +NewsNow)
       }
       const slot = getDueNewsSlot()
       if (slot && getSock()?.user?.id) await sendNews(getSock, slot)

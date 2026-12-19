@@ -11,7 +11,8 @@
 //      real payload for a placeholder row, we upgrade it.
 
 import pino from 'pino'
-import { store, pool } from './store.js'
+import { store } from './store.js'
+import { kvGet, kvSet } from './kvlocal.js'
 import {
   downloadVoice,
   downloadViewOnce,
@@ -30,14 +31,8 @@ let saveAllGroups = false
 let saveAllLoaded = null
 function loadSaveAll() {
   if (!saveAllLoaded) {
-    saveAllLoaded = (async () => {
-      await pool.query('CREATE TABLE IF NOT EXISTS asadmd_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-      const r = await pool.query(`SELECT value FROM asadmd_settings WHERE key = 'save_all_groups'`)
-      saveAllGroups = r.rows[0]?.value === '1'
-    })().catch((e) => {
-      saveAllLoaded = null
-      console.log(`[settings] could not load save_all_groups: ${e?.message || e}`)
-    })
+    saveAllLoaded = kvGet('save_all_groups').then((v) => { saveAllGroups = v === '1' })
+      .catch((e) => console.log(`[settings] could not load save_all_groups: ${e?.message || e}`))
   }
   return saveAllLoaded
 }
@@ -47,22 +42,11 @@ export async function getSaveAllGroups() {
   return saveAllGroups
 }
 
-// returns true when the setting was also saved to the database
+// local first (copied to the database at the next restart / redeploy)
 export async function setSaveAllGroups(on) {
   saveAllGroups = Boolean(on)
   saveAllLoaded = Promise.resolve() // a later load must not overwrite what was just set
-  try {
-    await pool.query('CREATE TABLE IF NOT EXISTS asadmd_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-    await pool.query(
-      `INSERT INTO asadmd_settings (key, value) VALUES ('save_all_groups', $1)
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-      [saveAllGroups ? '1' : '0']
-    )
-    return true
-  } catch (e) {
-    console.log(`[settings] could not save save_all_groups: ${e?.message || e}`)
-    return false
-  }
+  return kvSet('save_all_groups', saveAllGroups ? '1' : '0')
 }
 
 const REVOKE_TYPE = 0

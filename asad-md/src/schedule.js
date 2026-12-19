@@ -403,6 +403,7 @@ export async function cmdSchedule(sock, m, text, { owner = 'main' } = {}) {
          file.mimetype || null, file.filename || null, !!file.ptt, file.media]
       )
       const sid = ins.rows[0].id
+      wake()
       await say(
         `✅ ${KIND_LABEL[p.kind]} scheduled (#${sid})\n` +
           `To: ${toLabel}\nWhen: ${formatPkt(p.sendAt)} (GMT+5)\n\nCancel it with +Unschedule ${sid}`
@@ -424,6 +425,7 @@ export async function cmdSchedule(sock, m, text, { owner = 'main' } = {}) {
     [targetJid, p.digits, p.message, p.sendAt, jid, Date.now(), targetName, owner]
   )
   const id = r.rows[0].id
+  wake()
   const preview = p.message.length > 200 ? p.message.slice(0, 200) + '…' : p.message
   await sock.sendMessage(
     jid,
@@ -499,6 +501,11 @@ let online = false
 let timer = null
 const armed = new Set() // schedule ids with a send timer already set
 
+// Neon is only asked when a schedule can actually be due. nextDue = send time of the earliest
+// pending schedule (Infinity = none, 0 = unknown). wake() is called whenever something changes.
+let nextDue = 0
+const wake = () => { nextDue = 0 }
+
 export function setSchedulerOnline(v) {
   online = Boolean(v)
 }
@@ -515,7 +522,7 @@ async function fire(getSock, row) {
   armed.delete(row.id)
   const owner = row.owner || 'main'
   const sock = owner === 'main' ? (online ? getSock() : null) : getOwnerSock(owner)
-  if (!sock) return // not connected: the next tick re-arms it
+  if (!sock) { wake(); return } // not connected: the next tick re-arms it
 
   // claim it (a cancelled schedule is no longer 'pending', so it is skipped)
   const claim = await pool.query(
@@ -554,6 +561,7 @@ async function fire(getSock, row) {
       `UPDATE asadmd_schedules SET status = $2, attempts = $3, error = $4, media = CASE WHEN $2 = 'failed' THEN NULL ELSE media END WHERE id = $1`,
       [row.id, failed ? 'failed' : 'pending', attempts, String(e?.message || e).slice(0, 300)]
     )
+    wake()
     console.log(`[schedule] #${row.id} send error (${attempts}/3): ${e?.message || e}`)
     if (failed) {
       await notify(sock, row, `❌ Scheduled message #${row.id} to ${labelOf(row)} failed: ${e?.message || e}`)
@@ -563,9 +571,10 @@ async function fire(getSock, row) {
 
 async function tick(getSock) {
   try {
-    await ensureSchema()
     const now = Date.now()
     const lookahead = Math.max(20 * 1000, leadMs + 10 * 1000)
+    if (nextDue && now + lookahead < nextDue) return // nothing can be due yet: no database call
+    await ensureSchema()
     const due = await pool.query(
       `SELECT * FROM asadmd_schedules
        WHERE status = 'pending' AND send_at <= $1 ORDER BY send_at ASC LIMIT 50`,
@@ -584,6 +593,11 @@ async function tick(getSock) {
         fire(getSock, row).catch((e) => console.log(`[schedule] fire error: ${e?.message || e}`))
       }, wait)
     }
+    const nx = await pool.query(
+      `SELECT MIN(send_at) AS m FROM asadmd_schedules WHERE status = 'pending' AND send_at > $1`,
+      [now + lookahead]
+    )
+    nextDue = nx.rows[0]?.m != null ? Number(nx.rows[0].m) : Infinity
   } catch (e) {
     console.log(`[schedule] tick error: ${e?.message || e}`)
   }
@@ -597,6 +611,7 @@ export function startScheduler(getSock) {
       // a crash mid-send leaves 'sending' rows: put them back in the queue
       pool.query(`UPDATE asadmd_schedules SET status = 'pending' WHERE status = 'sending'`)
     )
+    .then(() => wake())
     .catch((e) => console.log(`[schedule] init error: ${e?.message || e}`))
   timer = setInterval(() => tick(getSock), TICK_MS)
   console.log(`[schedule] scheduler started (timing: ${getTimingLabel()})`)

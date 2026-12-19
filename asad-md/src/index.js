@@ -1,8 +1,9 @@
 // src/index.js
 // Asad MD entry point: pairing-code login, reconnect logic, event wiring.
 //
-// Auth state lives in Postgres (src/auth-store.js) with a local disk
-// cache in ./auth-cache/ so short Neon outages do not force a re-pair.
+// Auth state, messages and settings live on the server disk (./data). Neon (Postgres) is used
+// only at boot (restore what is missing) and at shutdown/redeploy (copy everything new): see
+// src/sync.js. That keeps Neon's compute hours almost untouched.
 //
 // Env vars:
 //   DATABASE_URL   required — Neon Postgres connection string
@@ -29,7 +30,8 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 
 import { warmDb, pool as dbPool } from './store.js'; // also creates the pool on first import
-import { usePgAuthState, closePgAuth } from './auth-store.js';
+import { useLocalAuthState, deleteAuthKeysWhere } from './auth-local.js';
+import { bootRestore, flushEverything, startSync, bootInfo } from './sync.js';
 import { startLinkedDevices, setMainSock, getDeviceSock } from './devices.js';
 import { startConvo, consumeConvoUpload } from './convo.js';
 import { loadSettings, toCanonical } from './settings.js';
@@ -47,11 +49,6 @@ const MAX_COMMAND_AGE_SECONDS = 300;
 // Use ASADMD_LOG_LEVEL=debug only when debugging; the generic LOG_LEVEL is ignored.
 const logger = pino({ level: process.env.ASADMD_LOG_LEVEL || 'silent' });
 
-// Local cache directory — mirrors auth state to disk so a Neon hiccup
-// does not force a re-pair. Not authoritative; Postgres is the source
-// of truth. Deleted only by manual intervention.
-const AUTH_CACHE_DIR = './auth-cache';
-fs.mkdirSync(AUTH_CACHE_DIR, { recursive: true });
 fs.mkdirSync('./media/voice', { recursive: true });
 fs.mkdirSync('./media/viewonce', { recursive: true });
 
@@ -59,106 +56,13 @@ let phoneNumber = null;
 let reconnectAttempts = 0;
 const seenCommandIds = new Set();
 
-// ---------- local auth cache helpers ----------
-
-function cachePath(key) {
-  return path.join(AUTH_CACHE_DIR, key.replace(/[^A-Za-z0-9_-]/g, '_') + '.json');
-}
-
-function writeCache(key, value) {
-  try {
-    fs.writeFileSync(cachePath(key), JSON.stringify(value, (k, v) => {
-      if (v instanceof Uint8Array) return { __buf: Buffer.from(v).toString('base64') };
-      if (v && v.type === 'Buffer' && Array.isArray(v.data)) {
-        return { __buf: Buffer.from(v.data).toString('base64') };
-      }
-      return v;
-    }));
-  } catch (e) {
-    console.log(`[cache] write ${key} failed: ${e?.message || e}`);
-  }
-}
-
-function readCache(key) {
-  try {
-    const p = cachePath(key);
-    if (!fs.existsSync(p)) return null;
-    return JSON.parse(fs.readFileSync(p, 'utf8'), (k, v) => {
-      if (v && typeof v === 'object' && typeof v.__buf === 'string') {
-        return Buffer.from(v.__buf, 'base64');
-      }
-      return v;
-    });
-  } catch (e) {
-    console.log(`[cache] read ${key} failed: ${e?.message || e}`);
-    return null;
-  }
-}
-
-// Wraps the Postgres auth state with a local cache layer:
-//   - reads: try Postgres first, fall back to cache on failure
-//   - writes: always write to Postgres, always write to cache
-// If Postgres is unreachable at boot but cache has valid creds, the bot
-// still connects. saveCreds will retry Neon on the next save.
+// ---------- auth state (local first, see src/auth-local.js) ----------
 async function useCachedPgAuthState() {
-  let pgState;
-  let pgSaveCreds;
-  let pgClearAuth;
-  let pgAvailable = true;
-
-  try {
-    const r = await usePgAuthState();
-    pgState = r.state;
-    pgSaveCreds = r.saveCreds;
-    pgClearAuth = r.clearAuth;
-    console.log('[auth] Postgres auth state loaded');
-  } catch (e) {
-    pgAvailable = false;
-    console.log(`[auth] Postgres unavailable at boot: ${e?.message || e}`);
-    // fall back entirely to local cache
-    const cachedCreds = readCache('creds');
-    pgState = {
-      creds: cachedCreds || initAuthCreds(),
-      keys: {
-        get: async (type, ids) => {
-          const out = {};
-          for (const id of ids) {
-            const v = readCache(`${type}:${id}`);
-            if (v !== null) out[id] = (type === 'app-state-sync-key' && v) ? proto.Message.AppStateSyncKeyData.fromObject(v) : v;
-          }
-          return out;
-        },
-        set: async () => {
-          /* local-cache-only mode: writes handled by saveCreds below */
-        },
-      },
-    };
-  }
-
-  // Always mirror creds to cache immediately after Postgres save
-  const saveCreds = async () => {
-    writeCache('creds', pgState.creds);
-    if (pgAvailable && pgSaveCreds) {
-      try {
-        await pgSaveCreds();
-      } catch (e) {
-        console.log(`[auth] Postgres saveCreds failed (cache safe): ${e?.message || e}`);
-      }
-    }
-  };
-
-  return {
-    state: pgState,
-    saveCreds,
-    clearAuth: async () => {
-      // Wipe cache
-      try {
-        for (const f of fs.readdirSync(AUTH_CACHE_DIR)) fs.unlinkSync(path.join(AUTH_CACHE_DIR, f));
-      } catch { /* non-fatal */ }
-      if (pgAvailable && pgClearAuth) await pgClearAuth();
-    },
-  };
+  await bootRestore(); // restores from Neon only what the disk does not have
+  return useLocalAuthState();
 }
+
+const closeDb = () => dbPool.end().catch(() => {});
 
 // ---------- guarded loading of Part 2 / Part 3 modules ----------
 
@@ -308,7 +212,7 @@ let lastHealAny = 0; // while WhatsApp renegotiates a session, a few decrypt err
 async function deleteSessions(addresses) {
   for (const addr of addresses) {
     try {
-      await dbPool.query('DELETE FROM asadmd_auth WHERE key = $1', [`session:${addr}`]);
+      deleteAuthKeysWhere((k) => k === `session:${addr}`);
     } catch (e) {
       console.log(`[heal] could not delete session ${addr}: ${e?.message || e}`);
     }
@@ -356,27 +260,8 @@ console.error = (...args) => {
 // devices (your phone). They renegotiate automatically. Runs once per installation.
 let sweepTried = false;
 async function ownSessionSweep(sock) {
-  if (sweepTried) return; // at most once per process, even if saving the flag fails
+  // One-time migration of an older version. Not needed any more: a fresh login has fresh sessions.
   sweepTried = true;
-  try {
-    await dbPool.query('CREATE TABLE IF NOT EXISTS asadmd_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)').catch(() => {});
-    const done = await dbPool.query(`SELECT value FROM asadmd_settings WHERE key = 'session_sweep_v1'`).catch(() => ({ rows: [] }));
-    if (done.rows[0]?.value) return;
-    const users = [sock.user?.id, sock.user?.lid].filter(Boolean).map((j) => String(j).split('@')[0].split(':')[0]);
-    for (const u of new Set(users)) {
-      await dbPool.query(`DELETE FROM asadmd_auth WHERE key LIKE $1 OR key LIKE $2`, [`session:${u}.%`, `session:${u}\\_%`]);
-    }
-    try {
-      await dbPool.query(`INSERT INTO asadmd_settings (key, value, updated_at) VALUES ('session_sweep_v1','1',$1) ON CONFLICT (key) DO UPDATE SET value='1'`, [Date.now()]);
-    } catch {
-      await dbPool.query(`INSERT INTO asadmd_settings (key, value) VALUES ('session_sweep_v1','1') ON CONFLICT (key) DO UPDATE SET value='1'`);
-    }
-    lastHealAny = Date.now();
-    console.log('[heal] own-device sessions reset once; reconnecting so they are re-created');
-    setTimeout(() => { try { sock.end(new Error('heal: own sessions reset')); } catch { /* ignore */ } }, 1500);
-  } catch (e) {
-    console.log(`[heal] own-session sweep skipped: ${e?.message || e}`);
-  }
 }
 
 // ---------- connection watchdog ----------
@@ -439,6 +324,27 @@ function startWatchdog() {
       console.log(`[watchdog] error: ${e?.message || e}`);
     }
   }, 45_000);
+}
+
+// "Bot Connected Successfully" goes to my own chat when the bot starts, and again after a real
+// outage (more than 3 minutes). Quick reconnects of a healthy session stay silent.
+let announcedOnce = false;
+let lastClosedAt = 0;
+let lastAnnounceAt = 0;
+async function announceConnected(sock, ownJid) {
+  try {
+    const now = Date.now();
+    if (announcedOnce && !(lastClosedAt && now - lastClosedAt > 180_000)) return;
+    if (now - lastAnnounceAt < 120_000) return;
+    announcedOnce = true;
+    lastAnnounceAt = now;
+    let text = '*Bot Connected Successfully* ✅';
+    const m = bootInfo.messages;
+    if (m && m.count) text += `\n_${m.count} messages ready (${m.source === 'database' ? 'restored from the database' : 'from the server'})_`;
+    await sock.sendMessage(ownJid, { text });
+  } catch (e) {
+    console.log(`[Asad MD] could not send the connected notice: ${e?.message || e}`);
+  }
 }
 
 let settingsLoaded = false;
@@ -520,10 +426,12 @@ async function start() {
       const ownJid = jidNormalizedUser(sock.user.id);
       console.log(`[Asad MD] Logged in as ${ownJid}${sock.user.lid ? ` (LID: ${jidNormalizedUser(sock.user.lid)})` : ''}`);
       console.log('[Asad MD] Asad MD is online');
+      announceConnected(sock, ownJid);
       ownSessionSweep(sock);
     }
 
     if (connection === 'close') {
+      lastClosedAt = Date.now();
       setConnState('closed');
       setSchedulerOnline(false);
       const statusCode = lastDisconnect?.error?.output?.statusCode;
@@ -606,11 +514,17 @@ async function start() {
   });
 }
 
-process.on('SIGINT', async () => {
-  console.log('\n[Asad MD] Shutting down.');
-  try { await closePgAuth(); } catch { /* non-fatal */ }
+// Redeploy / restart / sleep: copy everything new to Neon, then leave.
+let shuttingDown = false;
+async function gracefulExit(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[Asad MD] ${sig} — saving everything to the database before exit…`);
+  await Promise.race([flushEverything('shutdown'), new Promise((r) => setTimeout(r, 18_000))]);
+  await Promise.race([closeDb(), new Promise((r) => setTimeout(r, 1500))]);
   process.exit(0);
-});
+}
+process.on('SIGINT', () => gracefulExit('SIGINT'));
 
 process.on('unhandledRejection', (e) => {
   console.error('[Asad MD] Unhandled rejection:', e?.message || e);
@@ -622,14 +536,11 @@ process.on('uncaughtException', (e) => {
   console.error('[Asad MD] Uncaught exception (kept running):', e?.message || e);
 });
 
-process.on('SIGTERM', async () => {
-  console.log('[Asad MD] SIGTERM — shutting down.');
-  try { await closePgAuth(); } catch { /* non-fatal */ }
-  process.exit(0);
-});
+process.on('SIGTERM', () => gracefulExit('SIGTERM'));
 
 startHealthServer();
 warmDb();
+startSync();
 startWatchdog();
 startScheduler(() => currentSock);
 startDailyNews(() => currentSock);

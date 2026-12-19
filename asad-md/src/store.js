@@ -1,7 +1,13 @@
-// src/store.js — Neon Postgres version
+// src/store.js — messages: LOCAL FIRST, Neon only when the server starts or stops.
 //
-// Same public API as the SQLite version, but backed by Postgres.
-// Schema auto-creates on first import.
+// Every message lives in memory and in ./data/messages.json on the server disk. Neon (Postgres)
+// is touched only by restoreMessages() (once, at boot, and only if the disk copy is missing, e.g.
+// after a redeploy) and flushMessages() (at shutdown / redeploy and a rare safety sync, see
+// sync.js). So normal chatting costs Neon no compute time at all.
+//
+// The newest LOCAL_MAX messages are kept; older ones are dropped one by one (oldest first),
+// here and in Neon, so storage never fills up.
+//
 // Requires DATABASE_URL in the environment.
 
 import fs from 'node:fs'
@@ -16,22 +22,19 @@ if (!process.env.DATABASE_URL) {
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
-  max: 8,
-  idleTimeoutMillis: 20_000,
-  connectionTimeoutMillis: 15_000, // Neon can take a few seconds to wake up
-  keepAlive: true,
-  keepAliveInitialDelayMillis: 10_000,
+  ssl: process.env.ASADMD_DB_SSL === '0' ? false : { rejectUnauthorized: false },
+  max: 4,
+  idleTimeoutMillis: 10_000,
+  connectionTimeoutMillis: 20_000, // Neon can take a few seconds to wake up
+  keepAlive: false, // never hold the database awake
 })
 
-// IMPORTANT: Neon closes idle connections (and suspends the database). Without an
-// 'error' listener, that kills the whole Node process with an uncaught exception.
+// A dropped idle connection must never kill the process.
 pool.on('error', (e) => {
   console.log(`[db] idle connection dropped (ignored): ${e?.message || e}`)
 })
 
-// One automatic retry for "connection went away" type errors, so the first command
-// after Neon wakes up (or after a redeploy) does not silently fail.
+// One automatic retry for "connection went away" type errors.
 const TRANSIENT = /terminat|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|timeout|Connection|57P0[1-3]|08\d\d\d/i
 const rawQuery = pool.query.bind(pool)
 pool.query = async (...args) => {
@@ -44,13 +47,15 @@ pool.query = async (...args) => {
   }
 }
 
-// Wake the database up in the background at boot so the first real query is fast.
+// Wake the database in the background at boot (the restore / settings loading needs it anyway).
 export function warmDb() {
   return pool.query('SELECT 1').catch((e) => console.log(`[db] warm-up failed: ${e?.message || e}`))
 }
 
-const TYPES = new Set(['text', 'voice', 'photo', 'video', 'sticker', 'gif', 'viewonce', 'other', 'call'])
+export const DATA_DIR = process.env.ASADMD_DATA_DIR || path.join(process.cwd(), 'data')
+try { fs.mkdirSync(DATA_DIR, { recursive: true }) } catch { /* reported when writing */ }
 
+const TYPES = new Set(['text', 'voice', 'photo', 'video', 'sticker', 'gif', 'viewonce', 'other', 'call'])
 const str = (v) => (v === undefined || v === null ? null : String(v))
 const toMs = (ts) => {
   if (ts && typeof ts.toNumber === 'function') ts = ts.toNumber()
@@ -59,6 +64,88 @@ const toMs = (ts) => {
   return n < 1e12 ? Math.round(n * 1000) : Math.round(n)
 }
 
+// ─── local copy ────────────────────────────────────────────────────────
+const FILE = path.join(DATA_DIR, 'messages.json')
+export const LOCAL_MAX = Number(process.env.ASADMD_LOCAL_MAX) > 0 ? Number(process.env.ASADMD_LOCAL_MAX) : 20000
+
+const local = new Map() // id -> row
+const dirty = new Set() // ids not yet in Neon
+const evicted = new Set() // ids dropped locally, to be removed from Neon too
+let wipePending = false
+let loadedFromDisk = false
+export const syncInfo = { failing: false, lastError: null }
+
+function readDisk() {
+  try {
+    if (!fs.existsSync(FILE)) return false
+    const d = JSON.parse(fs.readFileSync(FILE, 'utf8'))
+    for (const r of d.rows || []) if (r?.id) local.set(r.id, r)
+    for (const id of d.dirty || []) if (local.has(id)) dirty.add(id)
+    for (const id of d.evicted || []) evicted.add(id)
+    wipePending = !!d.wipePending
+    return true
+  } catch (e) {
+    console.log(`[store] could not read the local copy: ${e?.message || e}`)
+    return false
+  }
+}
+
+let persistTimer = null
+function writeDisk() {
+  try {
+    const tmp = FILE + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify({ rows: [...local.values()], dirty: [...dirty], evicted: [...evicted], wipePending }))
+    fs.renameSync(tmp, FILE)
+  } catch (e) {
+    console.log(`[store] could not write the local copy: ${e?.message || e}`)
+  }
+}
+function persistLater() {
+  if (persistTimer) return
+  persistTimer = setTimeout(() => { persistTimer = null; writeDisk() }, 4000)
+  persistTimer.unref?.()
+}
+export function persistMessagesNow() {
+  if (persistTimer) { clearTimeout(persistTimer); persistTimer = null }
+  writeDisk()
+}
+
+function evictIfNeeded() {
+  if (local.size <= LOCAL_MAX + 300) return
+  const rows = [...local.values()].sort((a, b) => a.timestamp - b.timestamp)
+  const drop = rows.slice(0, local.size - LOCAL_MAX)
+  for (const r of drop) {
+    local.delete(r.id)
+    dirty.delete(r.id)
+    evicted.add(r.id)
+  }
+  console.log(`[store] ${drop.length} oldest messages dropped to keep the storage small`)
+}
+
+function normalize(msg) {
+  const isDeleted = msg.deleted ? 1 : 0
+  return {
+    id: String(msg.id),
+    chat_jid: str(msg.chat_jid),
+    sender_jid: str(msg.sender_jid),
+    sender_name: str(msg.sender_name),
+    timestamp: toMs(msg.timestamp),
+    type: TYPES.has(msg.type) ? msg.type : 'other',
+    content: str(msg.content),
+    media_path: str(msg.media_path),
+    deleted: isDeleted,
+    deleted_at: isDeleted ? toMs(msg.deleted_at) : null,
+    chat_name: str(msg.chat_name),
+    chat_kind: str(msg.chat_kind),
+    reason: str(msg.reason),
+    sender_pn: str(msg.sender_pn),
+  }
+}
+
+const byNewest = (a, b) => b.timestamp - a.timestamp || String(b.id).localeCompare(String(a.id))
+const localRows = () => [...local.values()].sort(byNewest)
+
+// ─── Neon: restore at boot, flush at shutdown ──────────────────────────
 let schemaReady = false
 async function ensureSchema() {
   if (schemaReady) return
@@ -86,349 +173,164 @@ async function ensureSchema() {
   schemaReady = true
 }
 
-function row(r) {
-  return r
-    ? {
-        id: r.id,
-        chat_jid: r.chat_jid,
-        sender_jid: r.sender_jid,
-        sender_name: r.sender_name,
-        timestamp: Number(r.timestamp),
-        type: r.type,
-        content: r.content,
-        media_path: r.media_path,
-        deleted: Number(r.deleted),
-        deleted_at: r.deleted_at != null ? Number(r.deleted_at) : null,
-        chat_name: r.chat_name ?? null,
-        chat_kind: r.chat_kind ?? null,
-        reason: r.reason ?? null,
-        sender_pn: r.sender_pn ?? null,
-      }
-    : null
+const numOrNull = (v) => (v != null ? Number(v) : null)
+function fromDb(r) {
+  return {
+    id: r.id, chat_jid: r.chat_jid, sender_jid: r.sender_jid, sender_name: r.sender_name,
+    timestamp: Number(r.timestamp), type: r.type, content: r.content, media_path: r.media_path,
+    deleted: Number(r.deleted), deleted_at: numOrNull(r.deleted_at),
+    chat_name: r.chat_name ?? null, chat_kind: r.chat_kind ?? null, reason: r.reason ?? null, sender_pn: r.sender_pn ?? null,
+  }
 }
 
-const dbStore = {
-  async saveMessage(msg) {
-    await ensureSchema()
-    if (!msg || !msg.id) return null
-    const type = TYPES.has(msg.type) ? msg.type : 'other'
-    const isDeleted = msg.deleted ? 1 : 0
+// Called once at boot. A disk copy (the bot only restarted) is used as it is and Neon is not
+// touched; with no disk copy (new container after a redeploy) the newest messages come from Neon.
+let restored = null
+export function restoreMessages() {
+  if (restored) return restored
+  restored = (async () => {
+    if (readDisk()) {
+      loadedFromDisk = true
+      console.log(`[store] ${local.size} messages loaded from the server disk (${dirty.size} not yet in the database)`)
+      return { source: 'disk', count: local.size }
+    }
+    try {
+      await ensureSchema()
+      const r = await pool.query('SELECT * FROM asadmd_messages ORDER BY timestamp DESC, id DESC LIMIT $1', [LOCAL_MAX])
+      for (const row of r.rows.reverse()) local.set(row.id, fromDb(row))
+      persistMessagesNow()
+      console.log(`[store] ${local.size} messages restored from the database`)
+      return { source: 'database', count: local.size }
+    } catch (e) {
+      syncInfo.failing = true
+      syncInfo.lastError = String(e?.message || e)
+      console.log(`[store] could not restore from the database (starting empty): ${syncInfo.lastError.slice(0, 160)}`)
+      return { source: 'none', count: 0, error: syncInfo.lastError }
+    }
+  })()
+  return restored
+}
+
+// Sends everything new to Neon and removes what was dropped. Throws if Neon is unreachable.
+export async function flushMessages() {
+  const out = { saved: 0, removed: 0 }
+  if (!dirty.size && !evicted.size && !wipePending) return out
+  await ensureSchema()
+  if (wipePending) {
+    await pool.query('DELETE FROM asadmd_messages')
+    wipePending = false
+  }
+  const ids = [...dirty]
+  const CHUNK = 200
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const rows = ids.slice(i, i + CHUNK).map((id) => local.get(id)).filter(Boolean)
+    if (!rows.length) continue
+    const col = (k) => rows.map((r) => r[k])
     await pool.query(
       `INSERT INTO asadmd_messages (id, chat_jid, sender_jid, sender_name, timestamp, type, content, media_path, deleted, deleted_at, chat_name, chat_kind, reason, sender_pn)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[], $9::int[], $10::bigint[], $11::text[], $12::text[], $13::text[], $14::text[])
        ON CONFLICT (id) DO UPDATE SET
          sender_name = COALESCE(EXCLUDED.sender_name, asadmd_messages.sender_name),
-         type        = CASE WHEN EXCLUDED.type = 'other' THEN asadmd_messages.type ELSE EXCLUDED.type END,
-         content     = COALESCE(EXCLUDED.content, asadmd_messages.content),
-         media_path  = COALESCE(EXCLUDED.media_path, asadmd_messages.media_path),
+         type        = EXCLUDED.type,
+         content     = EXCLUDED.content,
+         media_path  = EXCLUDED.media_path,
+         deleted     = GREATEST(asadmd_messages.deleted, EXCLUDED.deleted),
+         deleted_at  = COALESCE(EXCLUDED.deleted_at, asadmd_messages.deleted_at),
          chat_name   = COALESCE(EXCLUDED.chat_name, asadmd_messages.chat_name),
          chat_kind   = COALESCE(EXCLUDED.chat_kind, asadmd_messages.chat_kind),
          reason      = COALESCE(EXCLUDED.reason, asadmd_messages.reason),
          sender_pn   = COALESCE(EXCLUDED.sender_pn, asadmd_messages.sender_pn)`,
-      [
-        String(msg.id),
-        str(msg.chat_jid),
-        str(msg.sender_jid),
-        str(msg.sender_name),
-        toMs(msg.timestamp),
-        type,
-        str(msg.content),
-        str(msg.media_path),
-        isDeleted,
-        isDeleted ? toMs(msg.deleted_at) : null,
-        str(msg.chat_name),
-        str(msg.chat_kind),
-        str(msg.reason),
-        str(msg.sender_pn),
-      ]
+      [col('id'), col('chat_jid'), col('sender_jid'), col('sender_name'), col('timestamp'), col('type'), col('content'),
+       col('media_path'), col('deleted'), col('deleted_at'), col('chat_name'), col('chat_kind'), col('reason'), col('sender_pn')]
     )
-    const r = await pool.query('SELECT * FROM asadmd_messages WHERE id = $1', [String(msg.id)])
-    return row(r.rows[0])
-  },
-
-  async getNameByJid(jids) {
-    await ensureSchema()
-    const list = (jids || []).filter(Boolean)
-    if (!list.length) return null
-    const r = await pool.query(
-      `SELECT sender_name FROM asadmd_messages
-       WHERE (sender_jid = ANY($1::text[]) OR chat_jid = ANY($1::text[]))
-         AND sender_name IS NOT NULL AND sender_name <> ''
-       ORDER BY timestamp DESC LIMIT 1`,
-      [list]
-    )
-    return r.rows[0]?.sender_name || null
-  },
-
-  async getMessageById(id) {
-    await ensureSchema()
-    if (!id) return null
-    const r = await pool.query('SELECT * FROM asadmd_messages WHERE id = $1', [String(id)])
-    return row(r.rows[0])
-  },
-
-  async markDeleted(id) {
-    await ensureSchema()
-    if (!id) return null
-    await pool.query(
-      'UPDATE asadmd_messages SET deleted = 1, deleted_at = $1 WHERE id = $2 AND deleted = 0',
-      [Date.now(), String(id)]
-    )
-    const r = await pool.query('SELECT * FROM asadmd_messages WHERE id = $1', [String(id)])
-    return row(r.rows[0])
-  },
-
-  async getAll() {
-    await ensureSchema()
-    const r = await pool.query('SELECT * FROM asadmd_messages ORDER BY timestamp DESC, id DESC')
-    return r.rows.map(row)
-  },
-
-  async getMessages({ limit = 20, sender } = {}) {
-    await ensureSchema()
-    const lim = Math.max(1, Math.min(10000, Number(limit) || 20))
-    if (sender) {
-      const p = `%${sender}%`
-      const r = await pool.query(
-        'SELECT * FROM asadmd_messages WHERE sender_jid ILIKE $1 OR sender_name ILIKE $1 ORDER BY timestamp DESC, id DESC LIMIT $2',
-        [p, lim]
-      )
-      return r.rows.map(row)
+    for (const r of rows) dirty.delete(r.id)
+    out.saved += rows.length
+  }
+  const gone = [...evicted]
+  for (let i = 0; i < gone.length; i += 500) {
+    await pool.query('DELETE FROM asadmd_messages WHERE id = ANY($1::text[])', [gone.slice(i, i + 500)])
+  }
+  out.removed = gone.length
+  evicted.clear()
+  // keep Neon as small as the local copy: remove whatever is older than the oldest local message
+  if (local.size >= LOCAL_MAX * 0.98) {
+    let oldest = Infinity
+    for (const r of local.values()) if (r.timestamp < oldest) oldest = r.timestamp
+    if (Number.isFinite(oldest)) {
+      const d = await pool.query('DELETE FROM asadmd_messages WHERE timestamp < $1', [oldest])
+      out.removed += d.rowCount || 0
     }
-    const r = await pool.query(
-      'SELECT * FROM asadmd_messages ORDER BY timestamp DESC, id DESC LIMIT $1',
-      [lim]
-    )
-    return r.rows.map(row)
-  },
-
-  async getDeleted(limit = 20) {
-    await ensureSchema()
-    const lim = Math.max(1, Math.min(10000, Number(limit) || 20))
-    const r = await pool.query(
-      'SELECT * FROM asadmd_messages WHERE deleted = 1 ORDER BY deleted_at DESC, id DESC LIMIT $1',
-      [lim]
-    )
-    return r.rows.map(row)
-  },
-
-  async searchText(keyword, limit = 50) {
-    await ensureSchema()
-    if (keyword === undefined || keyword === null || String(keyword).trim() === '') return []
-    const lim = Math.max(1, Math.min(10000, Number(limit) || 50))
-    const r = await pool.query(
-      'SELECT * FROM asadmd_messages WHERE content ILIKE $1 ORDER BY timestamp DESC, id DESC LIMIT $2',
-      [`%${String(keyword).trim()}%`, lim]
-    )
-    return r.rows.map(row)
-  },
-
-  async stats() {
-    await ensureSchema()
-    const [total, voice, del, per] = await Promise.all([
-      pool.query('SELECT COUNT(*)::int AS n FROM asadmd_messages'),
-      pool.query("SELECT COUNT(*)::int AS n FROM asadmd_messages WHERE type = 'voice'"),
-      pool.query('SELECT COUNT(*)::int AS n FROM asadmd_messages WHERE deleted = 1'),
-      pool.query(
-        `SELECT COALESCE(NULLIF(MAX(sender_name),''), sender_jid, 'unknown') AS name,
-                COUNT(*)::int AS count
-         FROM asadmd_messages GROUP BY sender_jid ORDER BY count DESC`
-      ),
-    ])
-    return {
-      total: total.rows[0].n,
-      voice: voice.rows[0].n,
-      deleted: del.rows[0].n,
-      perSender: per.rows.map((r) => ({ name: r.name, count: r.count })),
-    }
-  },
-
-  async wipeAll() {
-    await ensureSchema()
-    const r = await pool.query('DELETE FROM asadmd_messages')
-    return r.rowCount
-  },
-}
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Local copy on the server disk (./data/messages.json).
-// Every message is also kept here, so when Neon is down or its quota is used up the bot keeps
-// recording and +ShowNow & co. still show what is saved on the server instead of failing.
-// Anything saved while the database was unreachable is sent to it later, when it works again.
-// The disk survives restarts, but Render's free disk is wiped on a redeploy.
-// ─────────────────────────────────────────────────────────────────────────────
-const LOCAL_DIR = process.env.ASADMD_DATA_DIR || path.join(process.cwd(), 'data')
-const LOCAL_FILE = path.join(LOCAL_DIR, 'messages.json')
-const LOCAL_MAX = Number(process.env.ASADMD_LOCAL_MAX) > 0 ? Number(process.env.ASADMD_LOCAL_MAX) : 20000
-
-const local = new Map() // id -> row
-const pending = new Set() // ids not yet confirmed in the database
-let dbDownUntil = 0
-let offline = false
-let lastNote = 0
-
-try {
-  fs.mkdirSync(LOCAL_DIR, { recursive: true })
-  if (fs.existsSync(LOCAL_FILE)) {
-    const d = JSON.parse(fs.readFileSync(LOCAL_FILE, 'utf8'))
-    for (const r of d.rows || []) if (r?.id) local.set(r.id, r)
-    for (const id of d.pending || []) if (local.has(id)) pending.add(id)
-    console.log(`[store] local copy loaded: ${local.size} messages (${pending.size} waiting for the database)`)
   }
-} catch (e) {
-  console.log(`[store] could not read the local copy: ${e?.message || e}`)
+  persistMessagesNow()
+  return out
 }
 
-let persistTimer = null
-function persistLater() {
-  if (persistTimer) return
-  persistTimer = setTimeout(() => {
-    persistTimer = null
-    try {
-      const tmp = LOCAL_FILE + '.tmp'
-      fs.writeFileSync(tmp, JSON.stringify({ rows: [...local.values()], pending: [...pending] }))
-      fs.renameSync(tmp, LOCAL_FILE)
-    } catch (e) {
-      console.log(`[store] could not write the local copy: ${e?.message || e}`)
-    }
-  }, 3000)
-  persistTimer.unref?.()
-}
-
-function remember(r) {
-  const old = local.get(r.id)
-  const merged = old
-    ? {
-        ...old,
-        ...Object.fromEntries(Object.entries(r).filter(([k, v]) => v !== null && v !== undefined && !(k === 'type' && v === 'other'))),
-      }
-    : r
-  local.delete(r.id)
-  local.set(r.id, merged) // newest last
-  while (local.size > LOCAL_MAX) {
-    const k = local.keys().next().value
-    local.delete(k)
-    pending.delete(k)
-  }
-  return merged
-}
-
-function note(e) {
-  if (Date.now() - lastNote > 5 * 60_000) {
-    lastNote = Date.now()
-    console.log(`[store] database unavailable, using the local copy: ${String(e?.message || e).slice(0, 160)}`)
-  }
-}
-
-// run a database call; on failure remember it for a minute and return { failed: true }
-async function viaDb(fn) {
-  if (Date.now() < dbDownUntil) return { failed: true }
-  try {
-    const value = await fn()
-    offline = false
-    return { value }
-  } catch (e) {
-    offline = true
-    dbDownUntil = Date.now() + (/quota|exceeded|limit/i.test(String(e?.message)) ? 5 * 60_000 : 30_000)
-    note(e)
-    return { failed: true, error: e }
-  }
-}
-
-let flushing = false
-async function flushPending() {
-  if (flushing || !pending.size || Date.now() < dbDownUntil) return
-  flushing = true
-  try {
-    for (const id of [...pending].slice(0, 200)) {
-      const r = local.get(id)
-      if (!r) { pending.delete(id); continue }
-      const res = await viaDb(() => dbStore.saveMessage(r))
-      if (res.failed) break
-      pending.delete(id)
-    }
-    persistLater()
-  } finally {
-    flushing = false
-  }
-}
-setInterval(() => flushPending().catch(() => {}), 2 * 60_000).unref?.()
-
-const byNewest = (a, b) => b.timestamp - a.timestamp || String(b.id).localeCompare(String(a.id))
-const localRows = () => [...local.values()].sort(byNewest)
-
-function normalize(msg) {
-  const isDeleted = msg.deleted ? 1 : 0
-  return {
-    id: String(msg.id),
-    chat_jid: str(msg.chat_jid),
-    sender_jid: str(msg.sender_jid),
-    sender_name: str(msg.sender_name),
-    timestamp: toMs(msg.timestamp),
-    type: TYPES.has(msg.type) ? msg.type : 'other',
-    content: str(msg.content),
-    media_path: str(msg.media_path),
-    deleted: isDeleted,
-    deleted_at: isDeleted ? toMs(msg.deleted_at) : null,
-    chat_name: str(msg.chat_name),
-    chat_kind: str(msg.chat_kind),
-    reason: str(msg.reason),
-    sender_pn: str(msg.sender_pn),
-  }
-}
-
+// ─── public API (same as before; everything is local) ──────────────────
 export const store = {
-  // true while the last database call failed: what is shown comes from the server's local copy
-  get offline() { return offline },
+  // true while the last attempt to back up to Neon failed (data is still safe on the server disk)
+  get offline() { return syncInfo.failing },
 
   async saveMessage(msg) {
     if (!msg || !msg.id) return null
-    const mine = remember(normalize(msg))
-    pending.add(mine.id)
+    const n = normalize(msg)
+    const old = local.get(n.id)
+    const merged = old
+      ? { ...old, ...Object.fromEntries(Object.entries(n).filter(([k, v]) => v !== null && v !== undefined && !(k === 'type' && v === 'other'))) }
+      : n
+    local.set(n.id, merged)
+    dirty.add(n.id)
+    evictIfNeeded()
     persistLater()
-    const res = await viaDb(() => dbStore.saveMessage(msg))
-    if (res.failed) return mine
-    pending.delete(mine.id)
-    if (res.value) local.set(mine.id, { ...mine, ...res.value })
-    flushPending().catch(() => {})
-    return res.value || mine
+    return merged
   },
 
   async getNameByJid(jids) {
-    const res = await viaDb(() => dbStore.getNameByJid(jids))
-    if (!res.failed) return res.value
     const list = new Set((jids || []).filter(Boolean))
+    if (!list.size) return null
     return localRows().find((r) => r.sender_name && (list.has(r.sender_jid) || list.has(r.chat_jid)))?.sender_name || null
   },
 
   async getMessageById(id) {
-    const res = await viaDb(() => dbStore.getMessageById(id))
-    if (!res.failed && res.value) return res.value
-    return local.get(String(id)) || (res.failed ? null : res.value)
+    return id ? local.get(String(id)) || null : null
   },
 
   async markDeleted(id) {
     const r = local.get(String(id))
-    if (r && !r.deleted) {
-      local.set(r.id, { ...r, deleted: 1, deleted_at: Date.now() })
-      pending.add(r.id)
+    if (!r) return null
+    if (!r.deleted) {
+      const upd = { ...r, deleted: 1, deleted_at: Date.now() }
+      local.set(r.id, upd)
+      dirty.add(r.id)
       persistLater()
+      return upd
     }
-    const res = await viaDb(() => dbStore.markDeleted(id))
-    if (res.failed) return local.get(String(id)) || null
-    if (res.value) { local.set(res.value.id, res.value); pending.delete(res.value.id) }
-    return res.value
+    return r
+  },
+
+  // used when a stored media file is deleted to free disk space
+  async clearMedia(filePath) {
+    const base = path.basename(String(filePath))
+    let n = 0
+    for (const r of local.values()) {
+      if (r.media_path && path.basename(r.media_path) === base) {
+        local.set(r.id, {
+          ...r,
+          media_path: null,
+          content: r.type === 'voice' ? 'Voice note (file removed)' : `${r.content || 'Media'} (file removed)`,
+        })
+        dirty.add(r.id)
+        n++
+      }
+    }
+    if (n) persistLater()
+    return n
   },
 
   async getAll() {
-    const res = await viaDb(() => dbStore.getAll())
-    return res.failed ? localRows() : res.value
+    return localRows()
   },
 
   async getMessages({ limit = 20, sender } = {}) {
-    const res = await viaDb(() => dbStore.getMessages({ limit, sender }))
-    if (!res.failed) return res.value
     const lim = Math.max(1, Math.min(10000, Number(limit) || 20))
     const q = sender ? String(sender).toLowerCase() : null
     return localRows()
@@ -437,23 +339,17 @@ export const store = {
   },
 
   async getDeleted(limit = 20) {
-    const res = await viaDb(() => dbStore.getDeleted(limit))
-    if (!res.failed) return res.value
     const lim = Math.max(1, Math.min(10000, Number(limit) || 20))
     return localRows().filter((r) => r.deleted === 1).sort((a, b) => (b.deleted_at || 0) - (a.deleted_at || 0)).slice(0, lim)
   },
 
   async searchText(keyword, limit = 50) {
-    const res = await viaDb(() => dbStore.searchText(keyword, limit))
-    if (!res.failed) return res.value
     if (keyword === undefined || keyword === null || String(keyword).trim() === '') return []
     const k = String(keyword).trim().toLowerCase()
     return localRows().filter((r) => String(r.content || '').toLowerCase().includes(k)).slice(0, Math.max(1, Math.min(10000, Number(limit) || 50)))
   },
 
   async stats() {
-    const res = await viaDb(() => dbStore.stats())
-    if (!res.failed) return res.value
     const rows = localRows()
     const per = new Map()
     for (const r of rows) {
@@ -474,10 +370,17 @@ export const store = {
   async wipeAll() {
     const n = local.size
     local.clear()
-    pending.clear()
-    persistLater()
-    const res = await viaDb(() => dbStore.wipeAll())
-    return res.failed ? n : res.value
+    dirty.clear()
+    evicted.clear()
+    wipePending = true
+    persistMessagesNow()
+    try {
+      await ensureSchema()
+      await pool.query('DELETE FROM asadmd_messages')
+      wipePending = false
+      persistMessagesNow()
+    } catch { /* stays pending: removed from Neon at the next sync */ }
+    return n
   },
 }
 
