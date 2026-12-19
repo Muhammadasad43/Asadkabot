@@ -15,6 +15,7 @@ import { store } from './store.js'
 import { kvGet, kvSet } from './kvlocal.js'
 import {
   downloadVoice,
+  downloadPhoto,
   downloadViewOnce,
   labelMedia,
   unwrapMessage,
@@ -306,7 +307,13 @@ export async function handleUpsert(sock, messages, type) {
       } else if (inner.extendedTextMessage?.text) {
         msgType = 'text'
         content = inner.extendedTextMessage.text
+      } else if (inner.imageMessage && inner.imageMessage.mimetype !== 'image/gif'
+                 && (media_path = await downloadPhoto(sock, m, inner))) {
+        // an ordinary photo (with or without caption), now saved on the server
+        msgType = 'photo'
+        content = inner.imageMessage.caption ? `Photo: ${inner.imageMessage.caption}` : 'Sent a photo'
       } else if (inner.imageMessage?.caption) {
+        media_path = null
         msgType = 'text'
         content = inner.imageMessage.caption
       } else if (inner.videoMessage?.caption) {

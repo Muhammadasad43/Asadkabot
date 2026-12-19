@@ -6,6 +6,7 @@
 //   +ShowNow                  — dump the archive grouped by sender
 //   +YesVoice<N>              — send voice note N from the last +ShowNow
 //   +YesView<N>               — send view-once item N from the last +ShowNow
+//   +YesPhoto<N>              — send saved photo N from the last +ShowNow
 //   +Schedule <num> "msg" [time] — schedule a message (see schedule.js)
 //   +Schedule early=<ms> / delay=<ms> — send scheduled messages early/late
 //   +ScheduleList / +Unschedule <N> — list / cancel scheduled messages
@@ -131,12 +132,15 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId) {
+function displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId = new Map()) {
   let line
   if (r.type === 'text') {
     line = r.content
   } else if (r.type === 'voice') {
     line = `🎤 Voice note (#${voiceIndexByMsgId.get(r.id) || '?'})`
+  } else if (r.type === 'photo' && photoIndexByMsgId.has(r.id)) {
+    const cap = String(r.content || '').replace(/^Photo:\s*/, '')
+    line = `🖼️ Photo (#${photoIndexByMsgId.get(r.id)})${r.content && r.content !== 'Sent a photo' && cap ? ': ' + cap : ''}`
   } else if (r.type === 'viewonce') {
     line = viewOnceIndexByMsgId.has(r.id)
       ? `📷 ${r.content} (View #${viewOnceIndexByMsgId.get(r.id)})`
@@ -197,6 +201,16 @@ async function cmdShowNow(sock, m) {
     }
   }
 
+  const photoList = []
+  const photoIndexByMsgId = new Map()
+  for (const r of all) {
+    if (r.type === 'photo' && r.media_path && fs.existsSync(r.media_path)) {
+      const idx = photoList.length + 1
+      photoList.push({ index: idx, id: r.id, sender_name: r.sender_name, timestamp: r.timestamp, media_path: r.media_path, content: r.content })
+      photoIndexByMsgId.set(r.id, idx)
+    }
+  }
+
   const viewOnceList = []
   const viewOnceIndexByMsgId = new Map()
   for (const r of all) {
@@ -221,7 +235,7 @@ async function cmdShowNow(sock, m) {
       blocks.push(block)
     }
     const stamp = formatPkt(r.timestamp)
-    const line = displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId)
+    const line = displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId)
     const last = block.groups[block.groups.length - 1]
     if (last && last.stamp === stamp) last.lines.push(line)
     else block.groups.push({ stamp, lines: [line] })
@@ -294,7 +308,7 @@ async function cmdShowNow(sock, m) {
     if (i < chunks.length - 1) await sleep(500)
   }
 
-  pendingVoiceBatch = { voiceList, viewOnceList, chatJid: jid, createdAt: Date.now() }
+  pendingVoiceBatch = { voiceList, viewOnceList, photoList, chatJid: jid, createdAt: Date.now() }
   console.log(`[cmd] +ShowNow — served ${all.length} messages, ${voiceList.length} voices, ${viewOnceList.length} view-once`)
 }
 
@@ -399,6 +413,43 @@ async function cmdYesView(sock, m, cmdRaw) {
     await sock.sendMessage(jid, { document: { url: record.media_path }, fileName: `viewonce-${N}.${ext}`, mimetype: 'application/octet-stream', caption: captionBase }, { quoted: m })
   }
   console.log(`[cmd] +YesView${N} — sent view-once item #${N} (${ext})`)
+}
+
+// ─── +YesPhoto<N> ───────────────────────────────────────────────────────
+async function cmdYesPhoto(sock, m, cmdRaw) {
+  const jid = m.key.remoteJid
+  const match = cmdRaw.match(/^\+yesphoto(\d+)$/i)
+  if (!match) {
+    await sock.sendMessage(jid, { text: applyPrefix('Give a photo number, for example *+YesPhoto1*.') }, { quoted: m })
+    return
+  }
+  const N = parseInt(match[1], 10)
+  if (!pendingVoiceBatch || !sameChat(pendingVoiceBatch.chatJid, jid)) {
+    await sock.sendMessage(jid, { text: 'Send ShowNow first to load the photo list.' }, { quoted: m })
+    return
+  }
+  if (Date.now() - pendingVoiceBatch.createdAt > BATCH_TTL_MS) {
+    await sock.sendMessage(jid, { text: 'Photo list expired. Send ShowNow again to refresh.' }, { quoted: m })
+    return
+  }
+  const list = pendingVoiceBatch.photoList || []
+  if (!list.length) {
+    await sock.sendMessage(jid, { text: 'No saved photos in the last ShowNow result.' }, { quoted: m })
+    return
+  }
+  if (N < 1 || N > list.length) {
+    await sock.sendMessage(jid, { text: `No photo #${N}. You have ${list.length}: try YesPhoto1 to YesPhoto${list.length}.` }, { quoted: m })
+    return
+  }
+  const record = await store.getMessageById(list[N - 1].id)
+  if (!record || !record.media_path || !fs.existsSync(record.media_path)) {
+    await sock.sendMessage(jid, { text: `Photo #${N} was removed from the server to free space.` }, { quoted: m })
+    return
+  }
+  const cap = String(record.content || '').replace(/^Photo:\s*/, '')
+  const caption = `🖼️ Photo #${N} from ${record.sender_name} • ${formatDisplayTime(record.timestamp)}` + (cap && cap !== 'Sent a photo' ? `\n${cap}` : '')
+  await sock.sendMessage(jid, { image: { url: record.media_path }, caption }, { quoted: m })
+  console.log(`[cmd] +YesPhoto${N} — sent photo #${N}`)
 }
 
 // ─── +DeleteAllChat ─────────────────────────────────────────────────────
@@ -569,13 +620,13 @@ async function cmdSaveGroups(sock, m, on) {
 // Commands typed in OTHER people's chats are strict: exact spelling/casing and
 // "-help" only. Anything else (like "+1") is silently ignored there.
 const STRICT_RE =
-  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|SendVoice)\d+)$/
+  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|YesPhoto|SendVoice)\d+)$/
 
 // Safe mode only (ASADMD_ALLOW_SHARE_IN_GROUPS=0): these show or change MY data,
 // so outside my own chat they answer in my own chat. By default every command
 // answers in the chat where it was typed.
 const PRIVATE_KEYS = new Set([
-  'shownow', 'yesvoice', 'yesview', 'schedule', 'schedulelist',
+  'shownow', 'yesvoice', 'yesview', 'yesphoto', 'schedule', 'schedulelist',
   'unschedule', 'deleteallchat', 'deleteallvoice', 'takegroupid',
   'convo', 'stopconvo', 'convolist',
 ])
@@ -629,6 +680,8 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
       await cmdShowNow(sock, target)
     } else if (cmd.startsWith('+yesvoice')) {
       await cmdYesVoice(sock, target, cmdRaw)
+    } else if (cmd.startsWith('+yesphoto')) {
+      await cmdYesPhoto(sock, target, cmdRaw)
     } else if (cmd.startsWith('+yesview')) {
       await cmdYesView(sock, target, cmdRaw)
     } else if (cmd === '+schedule') {

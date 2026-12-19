@@ -52,7 +52,7 @@ export function flushEverything(reason = 'sync') {
 }
 
 // ─── media cleanup (oldest first) ──────────────────────────────────────
-const MEDIA_DIRS = ['./media/voice', './media/viewonce']
+const MEDIA_DIRS = ['./media/voice', './media/viewonce', './media/photo']
 const MEDIA_MAX_MB = Number(process.env.ASADMD_MEDIA_MAX_MB) > 0 ? Number(process.env.ASADMD_MEDIA_MAX_MB) : 250
 const MIN_FREE_MB = Number(process.env.ASADMD_MIN_FREE_MB) > 0 ? Number(process.env.ASADMD_MIN_FREE_MB) : 150
 

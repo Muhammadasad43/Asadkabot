@@ -148,6 +148,29 @@ export async function downloadVoice(sock, m) {
   }
 }
 
+// ─── downloadPhoto ──────────────────────────────────────────────────────
+// Saves an ordinary (not view-once) photo to ./media/photo/<id>.<ext>.
+const PHOTO_MAX_BYTES = 12 * 1024 * 1024
+export async function downloadPhoto(sock, m, inner) {
+  const rawId = m?.key?.id ?? 'unknown'
+  try {
+    const len = Number(inner?.imageMessage?.fileLength?.toNumber ? inner.imageMessage.fileLength.toNumber() : inner?.imageMessage?.fileLength) || 0
+    if (len > PHOTO_MAX_BYTES) return null
+    const buffer = await downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage })
+    if (!buffer || buffer.length === 0 || buffer.length > PHOTO_MAX_BYTES) return null
+    const mime = String(inner?.imageMessage?.mimetype || '').toLowerCase()
+    const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg'
+    const dir = './media/photo'
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
+    const filePath = path.join(dir, `${String(rawId).replace(/[^A-Za-z0-9_-]/g, '_')}.${ext}`)
+    await fs.promises.writeFile(filePath, buffer)
+    return filePath
+  } catch (err) {
+    console.log(`[media] photo download failed for ${rawId}: ${err?.message || err}`)
+    return null
+  }
+}
+
 // ─── labelMedia ─────────────────────────────────────────────────────────
 // Classifies a non-text message into { type, content }. Takes the full
 // envelope m and reads m.message itself. GIF checks run before photo/video.

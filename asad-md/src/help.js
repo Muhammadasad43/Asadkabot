@@ -19,7 +19,8 @@ export const COMMANDS = {
       '*Usage:*\n```+ShowNow```\n\n' +
       '*Then:*\n' +
       '```+YesVoice1``` sends voice note 1\n' +
-      '```+YesView1``` sends view-once item 1',
+      '```+YesView1``` sends view-once item 1\n' +
+      '```+YesPhoto1``` sends saved photo 1',
   },
   yesvoice: {
     name: '+YesVoice<N>',
@@ -31,6 +32,18 @@ export const COMMANDS = {
       'The list stays valid for 30 minutes; after that, send +ShowNow again.\n\n' +
       '*Usage:*\n```+YesVoice<N>```\n\n' +
       '*Examples:*\n```+YesVoice1```\n```+YesVoice3```',
+  },
+  yesphoto: {
+    name: '+YesPhoto<N>',
+    short: 'Sends you a saved photo from the last +ShowNow list.',
+    help:
+      '*📌 +YesPhoto<N>*\n' +
+      'Sends you the saved photo with the number N from your last +ShowNow list.\n' +
+      'Photos from your private chats are saved automatically. The oldest ones are removed when the server runs low on space.\n' +
+      'Send +ShowNow first, because the numbers come from that list.\n' +
+      'The list stays valid for 30 minutes; after that, send +ShowNow again.\n\n' +
+      '*Usage:*\n```+YesPhoto<N>```\n\n' +
+      '*Examples:*\n```+YesPhoto1```\n```+YesPhoto2```',
   },
   yesview: {
     name: '+YesView<N>',
