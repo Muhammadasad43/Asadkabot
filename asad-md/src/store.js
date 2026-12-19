@@ -4,6 +4,8 @@
 // Schema auto-creates on first import.
 // Requires DATABASE_URL in the environment.
 
+import fs from 'node:fs'
+import path from 'node:path'
 import pg from 'pg'
 const { Pool } = pg
 
@@ -105,7 +107,7 @@ function row(r) {
     : null
 }
 
-export const store = {
+const dbStore = {
   async saveMessage(msg) {
     await ensureSchema()
     if (!msg || !msg.id) return null
@@ -245,6 +247,237 @@ export const store = {
     await ensureSchema()
     const r = await pool.query('DELETE FROM asadmd_messages')
     return r.rowCount
+  },
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Local copy on the server disk (./data/messages.json).
+// Every message is also kept here, so when Neon is down or its quota is used up the bot keeps
+// recording and +ShowNow & co. still show what is saved on the server instead of failing.
+// Anything saved while the database was unreachable is sent to it later, when it works again.
+// The disk survives restarts, but Render's free disk is wiped on a redeploy.
+// ─────────────────────────────────────────────────────────────────────────────
+const LOCAL_DIR = process.env.ASADMD_DATA_DIR || path.join(process.cwd(), 'data')
+const LOCAL_FILE = path.join(LOCAL_DIR, 'messages.json')
+const LOCAL_MAX = Number(process.env.ASADMD_LOCAL_MAX) > 0 ? Number(process.env.ASADMD_LOCAL_MAX) : 20000
+
+const local = new Map() // id -> row
+const pending = new Set() // ids not yet confirmed in the database
+let dbDownUntil = 0
+let offline = false
+let lastNote = 0
+
+try {
+  fs.mkdirSync(LOCAL_DIR, { recursive: true })
+  if (fs.existsSync(LOCAL_FILE)) {
+    const d = JSON.parse(fs.readFileSync(LOCAL_FILE, 'utf8'))
+    for (const r of d.rows || []) if (r?.id) local.set(r.id, r)
+    for (const id of d.pending || []) if (local.has(id)) pending.add(id)
+    console.log(`[store] local copy loaded: ${local.size} messages (${pending.size} waiting for the database)`)
+  }
+} catch (e) {
+  console.log(`[store] could not read the local copy: ${e?.message || e}`)
+}
+
+let persistTimer = null
+function persistLater() {
+  if (persistTimer) return
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    try {
+      const tmp = LOCAL_FILE + '.tmp'
+      fs.writeFileSync(tmp, JSON.stringify({ rows: [...local.values()], pending: [...pending] }))
+      fs.renameSync(tmp, LOCAL_FILE)
+    } catch (e) {
+      console.log(`[store] could not write the local copy: ${e?.message || e}`)
+    }
+  }, 3000)
+  persistTimer.unref?.()
+}
+
+function remember(r) {
+  const old = local.get(r.id)
+  const merged = old
+    ? {
+        ...old,
+        ...Object.fromEntries(Object.entries(r).filter(([k, v]) => v !== null && v !== undefined && !(k === 'type' && v === 'other'))),
+      }
+    : r
+  local.delete(r.id)
+  local.set(r.id, merged) // newest last
+  while (local.size > LOCAL_MAX) {
+    const k = local.keys().next().value
+    local.delete(k)
+    pending.delete(k)
+  }
+  return merged
+}
+
+function note(e) {
+  if (Date.now() - lastNote > 5 * 60_000) {
+    lastNote = Date.now()
+    console.log(`[store] database unavailable, using the local copy: ${String(e?.message || e).slice(0, 160)}`)
+  }
+}
+
+// run a database call; on failure remember it for a minute and return { failed: true }
+async function viaDb(fn) {
+  if (Date.now() < dbDownUntil) return { failed: true }
+  try {
+    const value = await fn()
+    offline = false
+    return { value }
+  } catch (e) {
+    offline = true
+    dbDownUntil = Date.now() + (/quota|exceeded|limit/i.test(String(e?.message)) ? 5 * 60_000 : 30_000)
+    note(e)
+    return { failed: true, error: e }
+  }
+}
+
+let flushing = false
+async function flushPending() {
+  if (flushing || !pending.size || Date.now() < dbDownUntil) return
+  flushing = true
+  try {
+    for (const id of [...pending].slice(0, 200)) {
+      const r = local.get(id)
+      if (!r) { pending.delete(id); continue }
+      const res = await viaDb(() => dbStore.saveMessage(r))
+      if (res.failed) break
+      pending.delete(id)
+    }
+    persistLater()
+  } finally {
+    flushing = false
+  }
+}
+setInterval(() => flushPending().catch(() => {}), 2 * 60_000).unref?.()
+
+const byNewest = (a, b) => b.timestamp - a.timestamp || String(b.id).localeCompare(String(a.id))
+const localRows = () => [...local.values()].sort(byNewest)
+
+function normalize(msg) {
+  const isDeleted = msg.deleted ? 1 : 0
+  return {
+    id: String(msg.id),
+    chat_jid: str(msg.chat_jid),
+    sender_jid: str(msg.sender_jid),
+    sender_name: str(msg.sender_name),
+    timestamp: toMs(msg.timestamp),
+    type: TYPES.has(msg.type) ? msg.type : 'other',
+    content: str(msg.content),
+    media_path: str(msg.media_path),
+    deleted: isDeleted,
+    deleted_at: isDeleted ? toMs(msg.deleted_at) : null,
+    chat_name: str(msg.chat_name),
+    chat_kind: str(msg.chat_kind),
+    reason: str(msg.reason),
+    sender_pn: str(msg.sender_pn),
+  }
+}
+
+export const store = {
+  // true while the last database call failed: what is shown comes from the server's local copy
+  get offline() { return offline },
+
+  async saveMessage(msg) {
+    if (!msg || !msg.id) return null
+    const mine = remember(normalize(msg))
+    pending.add(mine.id)
+    persistLater()
+    const res = await viaDb(() => dbStore.saveMessage(msg))
+    if (res.failed) return mine
+    pending.delete(mine.id)
+    if (res.value) local.set(mine.id, { ...mine, ...res.value })
+    flushPending().catch(() => {})
+    return res.value || mine
+  },
+
+  async getNameByJid(jids) {
+    const res = await viaDb(() => dbStore.getNameByJid(jids))
+    if (!res.failed) return res.value
+    const list = new Set((jids || []).filter(Boolean))
+    return localRows().find((r) => r.sender_name && (list.has(r.sender_jid) || list.has(r.chat_jid)))?.sender_name || null
+  },
+
+  async getMessageById(id) {
+    const res = await viaDb(() => dbStore.getMessageById(id))
+    if (!res.failed && res.value) return res.value
+    return local.get(String(id)) || (res.failed ? null : res.value)
+  },
+
+  async markDeleted(id) {
+    const r = local.get(String(id))
+    if (r && !r.deleted) {
+      local.set(r.id, { ...r, deleted: 1, deleted_at: Date.now() })
+      pending.add(r.id)
+      persistLater()
+    }
+    const res = await viaDb(() => dbStore.markDeleted(id))
+    if (res.failed) return local.get(String(id)) || null
+    if (res.value) { local.set(res.value.id, res.value); pending.delete(res.value.id) }
+    return res.value
+  },
+
+  async getAll() {
+    const res = await viaDb(() => dbStore.getAll())
+    return res.failed ? localRows() : res.value
+  },
+
+  async getMessages({ limit = 20, sender } = {}) {
+    const res = await viaDb(() => dbStore.getMessages({ limit, sender }))
+    if (!res.failed) return res.value
+    const lim = Math.max(1, Math.min(10000, Number(limit) || 20))
+    const q = sender ? String(sender).toLowerCase() : null
+    return localRows()
+      .filter((r) => !q || String(r.sender_jid || '').toLowerCase().includes(q) || String(r.sender_name || '').toLowerCase().includes(q))
+      .slice(0, lim)
+  },
+
+  async getDeleted(limit = 20) {
+    const res = await viaDb(() => dbStore.getDeleted(limit))
+    if (!res.failed) return res.value
+    const lim = Math.max(1, Math.min(10000, Number(limit) || 20))
+    return localRows().filter((r) => r.deleted === 1).sort((a, b) => (b.deleted_at || 0) - (a.deleted_at || 0)).slice(0, lim)
+  },
+
+  async searchText(keyword, limit = 50) {
+    const res = await viaDb(() => dbStore.searchText(keyword, limit))
+    if (!res.failed) return res.value
+    if (keyword === undefined || keyword === null || String(keyword).trim() === '') return []
+    const k = String(keyword).trim().toLowerCase()
+    return localRows().filter((r) => String(r.content || '').toLowerCase().includes(k)).slice(0, Math.max(1, Math.min(10000, Number(limit) || 50)))
+  },
+
+  async stats() {
+    const res = await viaDb(() => dbStore.stats())
+    if (!res.failed) return res.value
+    const rows = localRows()
+    const per = new Map()
+    for (const r of rows) {
+      const k = r.sender_jid || 'unknown'
+      const e = per.get(k) || { name: r.sender_name || k, count: 0 }
+      e.count++
+      if (r.sender_name) e.name = r.sender_name
+      per.set(k, e)
+    }
+    return {
+      total: rows.length,
+      voice: rows.filter((r) => r.type === 'voice').length,
+      deleted: rows.filter((r) => r.deleted === 1).length,
+      perSender: [...per.values()].sort((a, b) => b.count - a.count),
+    }
+  },
+
+  async wipeAll() {
+    const n = local.size
+    local.clear()
+    pending.clear()
+    persistLater()
+    const res = await viaDb(() => dbStore.wipeAll())
+    return res.failed ? n : res.value
   },
 }
 

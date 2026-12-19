@@ -156,10 +156,14 @@ async function cmdShowNow(sock, m) {
     ? await store.getAll()
     : await store.getMessages({ limit: 10000 })
 
+  const offlineNote = store.offline
+    ? '⚠️ *Database is offline* (Neon quota used up or unreachable). Showing what is saved on the server: only messages recorded since the last server restart or redeploy; older ones are in the database and will be visible again when it works.'
+    : ''
   if (!all || all.length === 0) {
-    await sock.sendMessage(jid, { text: 'Nothing recorded yet.' }, { quoted: m })
+    await sock.sendMessage(jid, { text: offlineNote ? offlineNote + '\n\nNothing saved on the server yet.' : 'Nothing recorded yet.' }, { quoted: m })
     return
   }
+  if (offlineNote) await sock.sendMessage(jid, { text: offlineNote }, { quoted: m })
 
   const everything = all
   all = all.filter(
