@@ -50,6 +50,7 @@ export function recordRecent(owner, messages) {
         ts,
         fromMe: !!m.key.fromMe,
         from: m.key.fromMe ? 'Me' : m.pushName || userPart(m.key.participant || jid),
+        who: m.key.fromMe ? '' : userPart(m.key.participant || m.key.remoteJidAlt || jid),
         text,
       }
       for (const key of new Set([userPart(jid), userPart(m.key.remoteJidAlt)].filter(Boolean))) {

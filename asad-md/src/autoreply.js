@@ -13,6 +13,8 @@
 //
 // Works for the main number (owner "main") and for every linked device (owner = phone).
 
+import fs from 'node:fs'
+import path from 'node:path'
 import { normalizeMessageContent } from '@whiskeysockets/baileys'
 import { pool } from './store.js'
 import { callModel } from './chatgpt.js'
@@ -22,19 +24,35 @@ const userPart = (j) => String(j || '').split('@')[0].split(':')[0]
 const isGroupJid = (jid) => /@g\.us$/.test(jid) || /^120363/.test(jid)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-// ─── tiny key/value storage (asadmd_settings) ──────────────────────────
+// ─── storage: database first, local file as a fallback ─────────────────
+// If the database is unavailable (for example its monthly quota is used up) the settings are
+// still kept in ./data-cache/ so they survive a normal reconnect. (Render's free disk is wiped
+// on every deploy/restart-from-sleep, so a working database is still the real fix.)
+const DATA_DIR = process.env.ASADMD_DATA_DIR || './data-cache'
+const fileFor = (key) => path.join(DATA_DIR, key.replace(/[^A-Za-z0-9_-]/g, '_') + '.json')
+function fileGet(key) {
+  try { return fs.readFileSync(fileFor(key), 'utf8') } catch { return null }
+}
+function fileSet(key, value) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true })
+    fs.writeFileSync(fileFor(key), String(value))
+    return true
+  } catch { return false }
+}
+
 let tableReady = false
 async function ensureTable() {
   if (tableReady) return
   await pool.query('CREATE TABLE IF NOT EXISTS asadmd_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
   tableReady = true
 }
-async function kvGet(key) {
+async function dbGet(key) {
   await ensureTable()
   const r = await pool.query('SELECT value FROM asadmd_settings WHERE key = $1', [key])
   return r.rows[0]?.value ?? null
 }
-async function kvSet(key, value) {
+async function dbSet(key, value) {
   await ensureTable()
   try {
     await pool.query(
@@ -42,12 +60,29 @@ async function kvSet(key, value) {
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
       [key, String(value), Date.now()]
     )
-  } catch {
+  } catch (e) {
+    if (/quota|exceeded|limit/i.test(String(e?.message))) throw e
     await pool.query(
       `INSERT INTO asadmd_settings (key, value) VALUES ($1, $2)
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
       [key, String(value)]
     )
+  }
+}
+// returns the stored text (database preferred, then the local file) or null
+async function kvGet(key) {
+  try {
+    const v = await dbGet(key)
+    if (v != null) return v
+  } catch { /* database down: use the file */ }
+  return fileGet(key)
+}
+// returns 'db' | 'file' | false (where it was saved)
+async function kvSet(key, value) {
+  const onDisk = fileSet(key, value) // always, it costs nothing
+  try { await dbSet(key, value); return 'db' } catch (e) {
+    console.log(`[autoreply] database save failed (${String(e?.message || e).slice(0, 120)})`)
+    return onDisk ? 'file' : false
   }
 }
 
@@ -78,8 +113,7 @@ async function getCfg(owner) {
 async function saveCfg(owner, cfg) {
   cfgCache.set(owner, cfg)
   try {
-    await kvSet(`autoreply:${owner}`, JSON.stringify(cfg))
-    return true
+    return await kvSet(`autoreply:${owner}`, JSON.stringify(cfg))
   } catch (e) {
     console.log(`[autoreply] could not save settings: ${e?.message || e}`)
     return false
@@ -212,11 +246,32 @@ async function handle(owner, sock, m, type) {
   const st = state(key)
   if (st.timer) clearTimeout(st.timer)
   // wait a few seconds: people send several short messages in a row, answer once
-  const wait = (group ? 8000 : 5000) + Math.floor(Math.random() * 2500)
+  const wait = group ? 2200 + Math.floor(Math.random() * 800) : 1200 + Math.floor(Math.random() * 600)
   st.timer = setTimeout(() => {
     st.timer = null
     respond(owner, sock, m, group).catch((e) => console.log(`[autoreply] reply failed: ${e?.message || e}`))
   }, wait)
+}
+
+// ─── fast model: Groq / Cerebras first (about a second), Pollinations as the fallback ───
+async function fastModel(messages) {
+  const providers = []
+  if (process.env.GROQ_API_KEY) providers.push(['https://api.groq.com/openai/v1/chat/completions', process.env.GROQ_API_KEY.trim(), process.env.ASADMD_AUTOREPLY_GROQ_MODEL || 'llama-3.3-70b-versatile'])
+  if (process.env.CEREBRAS_API_KEY) providers.push(['https://api.cerebras.ai/v1/chat/completions', process.env.CEREBRAS_API_KEY.trim(), process.env.ASADMD_AUTOREPLY_CEREBRAS_MODEL || 'llama-3.3-70b'])
+  for (const [url, key, model] of providers) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model, messages, temperature: 0.7, max_tokens: 120, stream: false }),
+        signal: AbortSignal.timeout(9000),
+      })
+      if (!res.ok) continue
+      const t = (await res.json())?.choices?.[0]?.message?.content
+      if (t && String(t).trim()) return String(t).trim()
+    } catch { /* next provider */ }
+  }
+  return callModel(messages, { timeout: 30_000, model: process.env.ASADMD_AUTOREPLY_MODEL || undefined })
 }
 
 // ─── writing the reply ─────────────────────────────────────────────────
@@ -224,6 +279,7 @@ const SYSTEM_PROMPT = `You are Muhammad Asad, replying on WhatsApp from your own
 Write exactly the way he writes (see "HOW I TYPE"): the same language mix (Roman Urdu / English / Urdu), casing, punctuation, spelling habits, slang, emoji habits (use emoji only if his samples do) and message length (usually very short).
 Hard rules:
 - Never say or hint that you are an AI, a bot, an assistant or an auto reply. Never write things like "How can I help you", "Sure!", "Of course", "Feel free", "Let me know if", "I'd be happy to", "Is there anything else". No offers of help, no customer-service tone, no explanations, no lists, no markdown.
+- Everything you know comes only from the conversation shown. Never mix in another chat or another person, never mention people, plans or facts that are not in it, and never attribute one person's words to another.
 - Reply like a real person inside THIS conversation: answer what was actually said, follow the chat context, keep it natural and brief (one short line is normal, two at most).
 - Never invent facts about where you are, what you did, plans, times, prices, promises or personal details. If the answer depends on that, give a vague natural reply in his style (for example that you are busy and will talk later) or output SKIP.
 - Output exactly SKIP, and nothing else, when: the message needs a real decision or commitment from him, asks for money, passwords/OTP/codes or private information, is emotional, serious or an emergency, is spam / a forward / an ad / only a link, is just an acknowledgement ("ok", "thanks", "👍") or ends the conversation, is not really addressed to you in a group, or when you are not sure.
@@ -263,24 +319,32 @@ async function respond(owner, sock, m, group) {
   if (now - st.last < MIN_GAP_MS) return
 
   const keys = new Set([userPart(jid), userPart(m.key.remoteJidAlt)].filter(Boolean))
-  const recent = getRecent(owner, keys).slice(-25)
-  const convo = recent.map((e) => `${e.fromMe ? 'Me' : e.from}: ${e.text}`)
+  const recent = getRecent(owner, keys).filter((e) => Date.now() - e.ts < 24 * 3_600_000).slice(-20)
+  const senderName = m.pushName || userPart(m.key.participant || jid)
+  const senderId = userPart(m.key.participant || m.key.remoteJidAlt || jid)
   const incoming = String(textOf(normalizeMessageContent(m.message)) || '').slice(0, 800)
-  if (!convo.length) convo.push(`${m.pushName || 'Them'}: ${incoming}`)
 
-  // style samples: this chat first, then the same kind of chat, then anything
+  // In groups two people can share a name: tell them apart by the last digits of their number.
+  const label = (e) => {
+    if (e.fromMe) return 'Me'
+    return group && e.who ? `${e.from} (…${e.who.slice(-4)})` : e.from
+  }
+  const convo = recent.map((e) => `${label(e)}: ${e.text}`)
+  if (!convo.length) convo.push(`${group ? `${senderName} (…${senderId.slice(-4)})` : senderName}: ${incoming}`)
+  const latestFrom = group ? `${senderName} (…${senderId.slice(-4)})` : senderName
+
+  // style samples: only HOW I type. This chat first; a few from other chats (short, no numbers or
+  // links) so that no private detail of another conversation can come across.
   const kind = group ? 'gc' : 'ib'
   const style = await getStyle(owner)
   const here = userPart(jid)
   const newest = [...style].reverse()
-  const pick = [
-    ...newest.filter((s) => s.jid === here),
-    ...newest.filter((s) => s.jid !== here && s.k === kind),
-    ...newest.filter((s) => s.jid !== here && s.k !== kind),
-  ]
-  const samples = [...new Set(pick.map((s) => s.t))].slice(0, 25)
+  const mine = [...new Set(newest.filter((s) => s.jid === here).map((s) => s.t))].slice(0, 14)
+  const plain = (t) => t.length <= 60 && !/\d|https?:|www\.|@/.test(t)
+  const others = [...new Set(newest.filter((s) => s.jid !== here && s.k === kind && plain(s.t)).map((s) => s.t))]
+    .filter((t) => !mine.includes(t)).slice(0, mine.length >= 10 ? 4 : 10)
 
-  let where = `private chat with ${m.pushName || userPart(jid)}`
+  let where = `private chat with ${senderName}`
   if (group) {
     where = 'group chat'
     try {
@@ -290,22 +354,19 @@ async function respond(owner, sock, m, group) {
   }
 
   const prompt = [
-    `HOW I TYPE (my real messages, most recent first):`,
-    samples.length ? samples.map((s) => `- ${s}`).join('\n') : '- (no samples yet: keep it short, casual, lowercase-friendly Roman Urdu/English)',
+    `HOW I TYPE — only the typing style (language, casing, length, emoji). These lines come from different chats: never repeat or refer to their content, names or facts.`,
+    [...mine, ...others].length ? [...mine, ...others].map((t) => `- ${t}`).join('\n') : '- (no samples yet: keep it short, casual, lowercase-friendly Roman Urdu/English)',
     '',
-    `CONVERSATION — ${where} (oldest to newest, "Me" is me):`,
+    `THIS CHAT ONLY — ${where}. ${group ? 'Several people write here; each line shows who wrote it.' : `Every line "${senderName}:" is the other person; "Me:" is me.`} Use nothing that is not in these lines. (oldest to newest)`,
     convo.join('\n'),
     '',
-    `Reply now to the latest message${group ? ` from ${m.pushName || 'them'}` : ''}. Output only my reply, or SKIP.`,
+    `The newest message is from ${latestFrom}${group ? '. Reply to THAT person and to what THEY said, not to anyone else in the group' : ''}. Output only my reply, or SKIP.`,
   ].join('\n')
 
-  const raw = await callModel(
-    [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: prompt },
-    ],
-    { timeout: 45_000, model: process.env.ASADMD_AUTOREPLY_MODEL || undefined }
-  )
+  const raw = await fastModel([
+    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'user', content: prompt },
+  ])
   const reply = clean(raw)
   if (!reply || /^skip\b/i.test(reply)) {
     console.log(`[autoreply] ${owner}: skipped (${group ? 'group' : 'inbox'})`)
@@ -321,7 +382,7 @@ async function respond(owner, sock, m, group) {
 
   try {
     await sock.sendPresenceUpdate('composing', jid)
-    await sleep(Math.min(6500, Math.max(1500, reply.length * 70)))
+    await sleep(Math.min(2200, Math.max(500, reply.length * 30)))
     await sock.sendPresenceUpdate('paused', jid)
   } catch { /* presence is optional */ }
 
@@ -350,6 +411,12 @@ function statusText(cfg) {
     `• Group chats: ${gc}\n` +
     `• Left out chats: ${cfg.excluded?.length || 0}`
   )
+}
+
+function saveNote(saved) {
+  if (saved === 'db') return ''
+  if (saved === 'file') return '\n\n⚠️ The database is not accepting writes (its quota may be used up), so this is kept on the server disk only. It works now and survives reconnects, but is lost when the service is redeployed.'
+  return '\n\n⚠️ Could not save anywhere — it works until the next restart.'
 }
 
 const USAGE =
@@ -384,8 +451,8 @@ export async function cmdAutoReply(sock, m, text, ctx = {}) {
     if (off) set.add(id)
     else set.delete(id)
     cfg.excluded = [...set]
-    await saveCfg(owner, cfg)
-    return say(off ? '✅ Auto reply will stay silent in that chat.' : '✅ Auto reply is allowed in that chat again.')
+    const saved = await saveCfg(owner, cfg)
+    return say((off ? '✅ Auto reply will stay silent in that chat.' : '✅ Auto reply is allowed in that chat again.') + saveNote(saved))
   }
 
   const ib = tokens.some((t) => IB.has(t))
@@ -395,5 +462,5 @@ export async function cmdAutoReply(sock, m, text, ctx = {}) {
   if (ib) cfg.ib = on
   if (gc) cfg.gc = off ? 'off' : tokens.includes('all') ? 'all' : 'directed'
   const saved = await saveCfg(owner, cfg)
-  return say(`✅ Done.\n\n${statusText(cfg)}${saved ? '' : '\n\n⚠️ Could not save to the database — this will reset on restart.'}`)
+  return say(`✅ Done.\n\n${statusText(cfg)}${saveNote(saved)}`)
 }
