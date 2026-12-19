@@ -67,6 +67,16 @@ export function recordRecent(owner, messages) {
   } catch { /* never break message handling */ }
 }
 
+// the buffered message with this id (any chat, either direction) or null
+export function findRecentById(owner, id) {
+  const chats = buffers.get(owner)
+  if (!chats || !id) return null
+  for (const list of chats.values()) {
+    for (let i = list.length - 1; i >= 0; i--) if (list[i].id === id) return list[i]
+  }
+  return null
+}
+
 // keys: user parts of the chat's jids (remoteJid, remoteJidAlt, ...)
 export function getRecent(owner, keys) {
   const chats = buffers.get(owner)

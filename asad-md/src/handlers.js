@@ -13,6 +13,7 @@
 import pino from 'pino'
 import { store } from './store.js'
 import { kvGet, kvSet } from './kvlocal.js'
+import { findRecentById } from './recent.js'
 import {
   downloadVoice,
   downloadPhoto,
@@ -301,6 +302,24 @@ export async function handleUpsert(sock, messages, type) {
         if (!media_path) {
           content = content + ' (content unavailable)'
         }
+      } else if (inner.reactionMessage) {
+        // an emoji reaction: "Sent ❤️ reaction to message <the message it was put on>"
+        const emoji = String(inner.reactionMessage.text || '').trim()
+        if (!emoji) continue // a removed reaction: nothing to record
+        const targetId = inner.reactionMessage.key?.id
+        let preview = ''
+        let mine = !!inner.reactionMessage.key?.fromMe
+        const rec = targetId ? await store.getMessageById(targetId) : null
+        if (rec) {
+          preview = rec.type === 'voice' ? '🎤 voice note' : rec.type === 'photo' ? `🖼️ photo${rec.content && !/^Sent a photo$/.test(rec.content) ? ' ' + rec.content.replace(/^Photo:\s*/, '') : ''}` : String(rec.content || '')
+        } else {
+          const r = targetId ? findRecentById('main', targetId) : null
+          if (r) { preview = r.text; mine = mine || r.fromMe }
+        }
+        preview = preview.replace(/\s+/g, ' ').trim()
+        if (preview.length > 80) preview = preview.slice(0, 80) + '…'
+        msgType = 'other'
+        content = `Sent ${emoji} reaction to message` + (preview ? ` "${preview}"` : '') + (mine ? ' (your message)' : '')
       } else if (inner.conversation) {
         msgType = 'text'
         content = inner.conversation

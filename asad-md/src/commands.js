@@ -137,7 +137,7 @@ function displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexBy
   if (r.type === 'text') {
     line = r.content
   } else if (r.type === 'voice') {
-    line = `🎤 Voice note (#${voiceIndexByMsgId.get(r.id) || '?'})`
+    line = voiceIndexByMsgId.has(r.id) ? `🎤 Voice note (#${voiceIndexByMsgId.get(r.id)})` : '🎤 Voice note (no longer on the server)'
   } else if (r.type === 'photo' && photoIndexByMsgId.has(r.id)) {
     const cap = String(r.content || '').replace(/^Photo:\s*/, '')
     line = `🖼️ Photo (#${photoIndexByMsgId.get(r.id)})${r.content && r.content !== 'Sent a photo' && cap ? ': ' + cap : ''}`
