@@ -204,13 +204,25 @@ export function compressVideo(src, out) {
 }
 
 let videoQueue = Promise.resolve()
-// Downloads + shrinks in the background. Resolves with the saved file path or null.
+// The DOWNLOAD starts right away (so a sender deleting the video a second later cannot cost us the
+// file); only the slow shrinking waits in the one-at-a-time queue. Resolves with the saved path or null.
 export function saveVideoLater(sock, m, inner) {
-  const job = videoQueue.then(() => doSaveVideo(sock, m, inner)).catch((e) => {
-    console.log(`[media] video job failed: ${e?.message || e}`)
-    return null
+  const id = String(m?.key?.id ?? 'unknown').replace(/[^A-Za-z0-9_-]/g, '_')
+  const tmpDir = './media/tmp'
+  fs.mkdirSync(tmpDir, { recursive: true })
+  const src = path.join(tmpDir, `${id}.src`)
+  const got = downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage })
+    .then(async (buffer) => {
+      if (!buffer || !buffer.length) return null
+      await fs.promises.writeFile(src, buffer) // on disk now, memory freed
+      return { size: buffer.length }
+    })
+    .catch((e) => { console.log(`[media] video download failed for ${id}: ${e?.message || e}`); return null })
+  const job = got.then((info) => {
+    if (!info) return null
+    return (videoQueue = videoQueue.then(() => doSaveVideo(id, src, info.size, inner))
+      .catch((e) => { console.log(`[media] video job failed: ${e?.message || e}`); return null }))
   })
-  videoQueue = job.then(() => undefined, () => undefined)
   return job
 }
 
@@ -223,31 +235,24 @@ export function wantsVideo(inner) {
   return true
 }
 
-async function doSaveVideo(sock, m, inner) {
-  const id = String(m?.key?.id ?? 'unknown').replace(/[^A-Za-z0-9_-]/g, '_')
-  const tmpDir = './media/tmp'
+async function doSaveVideo(id, src, size, inner) {
   const outDir = './media/video'
-  fs.mkdirSync(tmpDir, { recursive: true })
   fs.mkdirSync(outDir, { recursive: true })
-  const src = path.join(tmpDir, `${id}.src`)
   const out = path.join(outDir, `${id}.mp4`)
   try {
-    const buffer = await downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage })
-    if (!buffer || !buffer.length) return null
-    await fs.promises.writeFile(src, buffer)
     try {
       await compressVideo(src, out)
       // keep the original instead when it is already smaller than the shrunk copy
-      if (fs.statSync(out).size >= buffer.length && String(inner?.videoMessage?.mimetype || '').includes('mp4')) {
+      if (fs.statSync(out).size >= size && String(inner?.videoMessage?.mimetype || '').includes('mp4')) {
         fs.copyFileSync(src, out)
       }
     } catch (e) {
       console.log(`[media] video shrink failed for ${id}: ${e?.message || e}`)
-      if (buffer.length <= 8 * 1048576) fs.copyFileSync(src, out) // small enough to keep as it is
+      if (size <= 8 * 1048576) fs.copyFileSync(src, out) // small enough to keep as it is
       else return null
     }
     const kb = Math.round(fs.statSync(out).size / 1024)
-    console.log(`[media] video ${id} saved (${Math.round(buffer.length / 1024)} KB -> ${kb} KB)`)
+    console.log(`[media] video ${id} saved (${Math.round(size / 1024)} KB -> ${kb} KB)`)
     return out
   } finally {
     try { fs.unlinkSync(src) } catch { /* nothing to clean */ }
