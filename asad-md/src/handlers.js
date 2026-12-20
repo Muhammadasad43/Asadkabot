@@ -14,6 +14,7 @@ import pino from 'pino'
 import { store } from './store.js'
 import { kvGet, kvSet } from './kvlocal.js'
 import { findRecentById } from './recent.js'
+import { vaultForward, vaultNoteMissing } from './vault.js'
 import {
   downloadVoice,
   downloadPhoto,
@@ -160,7 +161,7 @@ async function chatNameFor(sock, jid) {
 
 // Logs an empty-envelope incoming message as a view-once placeholder.
 // Called when Baileys delivers count=1 but hasMsg=false on a personal chat.
-async function recordEmptyEnvelope(m) {
+async function recordEmptyEnvelope(sock, m) {
   const id = m.key.id
   const existing = await store.getMessageById(id)
   if (existing) return
@@ -179,6 +180,7 @@ async function recordEmptyEnvelope(m) {
     deleted: 0,
     deleted_at: null,
   })
+  vaultNoteMissing(sock, { from: m.pushName || String(m.key.remoteJid).split('@')[0], ts: Number(m.messageTimestamp) * 1000 })
   console.log(
     `[capture] ${m.pushName || m.key.remoteJid} → viewonce placeholder: ${id.slice(-6)}`
   )
@@ -249,7 +251,7 @@ export async function handleUpsert(sock, messages, type) {
       // Empty envelope from a personal contact — this is Baileys 7's
       // signature for a view-once message whose media key is withheld.
       if (!m.message) {
-        if (!nonInbox) await recordEmptyEnvelope(m)
+        if (!nonInbox) await recordEmptyEnvelope(sock, m)
         continue
       }
 
@@ -288,6 +290,9 @@ export async function handleUpsert(sock, messages, type) {
       const chat_kind = !nonInbox ? 'private' : jid.endsWith('@newsletter') ? 'channel' : 'group'
       const chat_name = nonInbox ? await chatNameFor(sock, jid) : null
       const sender_pn = pnOf(m.key.participantAlt, m.key.remoteJidAlt, m.key.participant, jid)
+
+      // copy any media into my own chat right away (the download starts now, the sender may delete later)
+      vaultForward(sock, m, { from: sender_name, chat: nonInbox ? chat_name : '', ts: timestamp, isGroup: nonInbox })
 
       let msgType
       let content

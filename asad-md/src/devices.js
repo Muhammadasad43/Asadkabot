@@ -31,6 +31,7 @@ import { downloadVoice, downloadPhoto, saveVideoLater, wantsVideo, downloadViewO
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
 import { cmdChatGPT } from './chatgpt.js'
 import { recordRecent, findRecentById } from './recent.js'
+import { vaultForward } from './vault.js'
 import { cmdAutoReply, autoreplyObserve } from './autoreply.js'
 import {
   cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList,
@@ -352,6 +353,9 @@ async function handleDeviceUpsert(phone, sock, row, messages) {
       const sender_jid = m.key.participant || jid
       const sender_name = m.pushName || sender_jid.split('@')[0]
       const timestamp = Number(m.messageTimestamp) * 1000
+
+      // copy any media into the owner's own chat right away
+      vaultForward(sock, m, { from: sender_name, chat: nonInbox ? chat_name : '', ts: timestamp, isGroup: nonInbox })
 
       let msgType, content, media_path = null
       let refReason = null
