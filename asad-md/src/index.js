@@ -148,8 +148,15 @@ function toSeconds(ts) {
 async function maybeRunCommand(sock, m) {
   // Only messages sent from MY account count (fromMe) — nobody else can run commands.
   if (!m?.key?.fromMe || !m.message) return;
+  // The Meta AI thread cannot receive a bot reply: run the command as if typed in my own chat
+  // (the answer arrives there).
+  const rj = String(m.key.remoteJid || '');
+  const metaAi = /@bot$/i.test(rj) || /^1313555\d+@/.test(rj);
+  if (metaAi) {
+    m = { ...m, key: { ...m.key, remoteJid: jidNormalizedUser(sock.user?.id || '') } };
+  }
   if (await consumeConvoUpload(sock, m, 'main').catch(() => false)) return;
-  const self = isSelfChat(sock, m.key);
+  const self = metaAi || isSelfChat(sock, m.key);
 
   const text = toCanonical(getText(m.message));
   if (!text) return;

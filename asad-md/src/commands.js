@@ -704,8 +704,10 @@ async function cmdSaveGroups(sock, m, on) {
 // ─── dispatcher ─────────────────────────────────────────────────────────
 // Commands typed in OTHER people's chats are strict: exact spelling/casing and
 // "-help" only. Anything else (like "+1") is silently ignored there.
+// Every real command works in ANY chat, group or inbox I type it in (capital letters do not matter).
+// Only a real command word counts, so a stray "+1" in someone's chat is ignored.
 const STRICT_RE =
-  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|YesPhoto|YesVideo|SendVoice)\d+)$/
+  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|Autorepy|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|NewsNow|NewsTime|Backup|ChangePrefix|ResetPrefix|(?:YesVoice|YesView|YesPhoto|YesVideo|SendVoice)\d+)$/i
 
 // Safe mode only (ASADMD_ALLOW_SHARE_IN_GROUPS=0): these show or change MY data,
 // so outside my own chat they answer in my own chat. By default every command
@@ -751,7 +753,7 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
 
     // "+<Command> help" (own chat: help/-help/--help/-h/?)  ·  other chats: "-help" only
     const helpAsked =
-      args.length === 1 && (self ? HELP_TOKENS.has(args[0].toLowerCase()) : args[0] === '-help')
+      args.length === 1 && HELP_TOKENS.has(args[0].toLowerCase())
     if (helpAsked) {
       let h = helpFor(key)
       if (h && key === 'schedule') h += `\n\n*Current timing:* ${getTimingLabel()}`

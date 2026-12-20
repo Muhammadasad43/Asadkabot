@@ -27,10 +27,10 @@ import makeWASocket, {
 import { pool } from './store.js'
 import { getLiveWaVersion } from './wa-version.js'
 import { normalizePhone, formatPkt, cmdSchedule, cmdScheduleList, cmdUnschedule, purgeSchedulesFor } from './schedule.js'
-import { downloadVoice, downloadViewOnce, labelMedia, unwrapMessage, viewOnceExtension } from './media.js'
+import { downloadVoice, downloadPhoto, saveVideoLater, wantsVideo, downloadViewOnce, labelMedia, unwrapMessage, viewOnceExtension } from './media.js'
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
 import { cmdChatGPT } from './chatgpt.js'
-import { recordRecent } from './recent.js'
+import { recordRecent, findRecentById } from './recent.js'
 import { cmdAutoReply, autoreplyObserve } from './autoreply.js'
 import {
   cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList,
@@ -354,6 +354,8 @@ async function handleDeviceUpsert(phone, sock, row, messages) {
       const timestamp = Number(m.messageTimestamp) * 1000
 
       let msgType, content, media_path = null
+      let refReason = null
+      let queueVideo = false
       if (viewOnce) {
         const r = labelMedia(m)
         msgType = r.type
@@ -363,7 +365,38 @@ async function handleDeviceUpsert(phone, sock, row, messages) {
         if (!media_path) content += ' (content unavailable)'
       } else if (inner.conversation) { msgType = 'text'; content = inner.conversation }
       else if (inner.extendedTextMessage?.text) { msgType = 'text'; content = inner.extendedTextMessage.text }
-      else if (inner.imageMessage?.caption) { msgType = 'text'; content = inner.imageMessage.caption }
+      else if (inner.reactionMessage) {
+        // "Sent ❤️ reaction to message <text>" — linked to the message it belongs to
+        const emoji = String(inner.reactionMessage.text || '').trim()
+        if (!emoji) continue // a removed reaction
+        const targetId = inner.reactionMessage.key?.id
+        let preview = ''
+        let mine = !!inner.reactionMessage.key?.fromMe
+        let targetTs = 0
+        const rec = targetId ? await deviceGetById(phone, targetId) : null
+        if (rec) {
+          targetTs = Number(rec.timestamp)
+          preview = rec.type === 'voice' ? '🎤 voice note' : rec.type === 'photo' ? '🖼️ photo' : String(rec.content || '')
+        } else {
+          const r = targetId ? findRecentById(phone, targetId) : null
+          if (r) { preview = r.text; mine = mine || r.fromMe; targetTs = r.ts }
+        }
+        preview = preview.replace(/\s+/g, ' ').trim()
+        if (preview.length > 80) preview = preview.slice(0, 80) + '…'
+        msgType = 'reaction'
+        if (targetId) refReason = `react:${targetId}:${targetTs || 0}`
+        content = `Sent ${emoji} reaction to message` + (preview ? ` "${preview}"` : '') + (mine ? ' (your message)' : '')
+      }
+      else if (inner.imageMessage && inner.imageMessage.mimetype !== 'image/gif' && (media_path = await downloadPhoto(sock, m, inner))) {
+        msgType = 'photo'
+        content = inner.imageMessage.caption ? `Photo: ${inner.imageMessage.caption}` : 'Sent a photo'
+      }
+      else if (inner.imageMessage?.caption) { media_path = null; msgType = 'text'; content = inner.imageMessage.caption }
+      else if (wantsVideo(inner)) {
+        msgType = 'video'
+        content = inner.videoMessage.caption ? `Video: ${inner.videoMessage.caption}` : 'Sent a video'
+        queueVideo = true
+      }
       else if (inner.videoMessage?.caption) { msgType = 'text'; content = inner.videoMessage.caption }
       else if (inner.audioMessage) {
         const p = await downloadVoice(sock, m)
@@ -376,10 +409,17 @@ async function handleDeviceUpsert(phone, sock, row, messages) {
         content = r.content
       }
 
-      await deviceSaveMessage(phone, {
+      const rowToSave = {
         id: m.key.id, chat_jid: jid, sender_jid, sender_name, timestamp, type: msgType,
-        content, media_path, chat_name, chat_kind, reason: reasons.join(',') || null,
-      })
+        content, media_path, chat_name, chat_kind, reason: refReason || reasons.join(',') || null,
+      }
+      await deviceSaveMessage(phone, rowToSave)
+      if (queueVideo) {
+        // shrunk to 360p in the background, then attached to the saved row
+        saveVideoLater(sock, m, inner)
+          .then((p) => (p ? deviceSaveMessage(phone, { ...rowToSave, media_path: p }) : null))
+          .catch(() => {})
+      }
     } catch (e) {
       console.log(`[device ${phone}] capture error: ${e?.message || e}`)
     }
@@ -406,10 +446,10 @@ const sessions = new Map() // phone -> session
 const deviceSeen = new Set() // handled own-message ids
 // Commands a linked device owner may type in ANY chat or group (exact spelling, "+" prefix).
 const DEVICE_ANYCHAT_RE =
-  /^\+(?:Help|ShowNow|YesVoice\d+|YesView\d+|SetName|SaveAllGroupChats|SaveOnlyNeededChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList|Schedule|ScheduleList|Unschedule|ChatGPT|Autoreply)$/
+  /^\+(?:Help|ShowNow|YesVoice\d+|YesView\d+|YesPhoto\d+|YesVideo\d+|SetName|SaveAllGroupChats|SaveOnlyNeededChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList|Schedule|ScheduleList|Unschedule|ChatGPT|Autoreply|Autorepy)$/i
 // These show or erase the owner's saved data. Safe mode (ASADMD_ALLOW_SHARE_IN_GROUPS=0), same
 // switch as the main number: outside their own chat the answer goes to their own chat instead.
-const DEVICE_PRIVATE_RE = /^\+(?:ShowNow|YesVoice\d+|YesView\d+|DeleteAllChat|DeleteAllVoice)$/
+const DEVICE_PRIVATE_RE = /^\+(?:ShowNow|YesVoice\d+|YesView\d+|YesPhoto\d+|YesVideo\d+|DeleteAllChat|DeleteAllVoice)$/i
 const ALLOW_SHARE = process.env.ASADMD_ALLOW_SHARE_IN_GROUPS !== '0'
 const MAX_COMMAND_AGE_S = 300
 const tsSeconds = (ts) => {
@@ -598,7 +638,7 @@ async function openSocket(session) {
     recordRecent(phone, messages) // short in-memory history for +ChatGPT summary
     for (const m of messages) autoreplyObserve(phone, sock, m, type) // +Autoreply
     if (type === 'notify') await handleDeviceUpsert(phone, sock, session.row, messages)
-    for (const m of messages) {
+    for (let m of messages) {
       if (m?.key?.fromMe && m.message) {
         const ts = tsSeconds(m.messageTimestamp)
         if (ts && Date.now() / 1000 - ts > MAX_COMMAND_AGE_S) continue // old message, not a live command
@@ -616,7 +656,11 @@ async function openSocket(session) {
         const text = (_c?.conversation || _c?.extendedTextMessage?.text ||
           _c?.imageMessage?.caption || _c?.videoMessage?.caption || _c?.documentMessage?.caption || '').trim()
         const mine = new Set([jidNormalizedUser(sock.user?.id), jidNormalizedUser(sock.user?.lid || '')].filter(Boolean))
-        const self = [m.key.remoteJid, m.key.remoteJidAlt].filter(Boolean).some((j) => mine.has(jidNormalizedUser(j)))
+        const rj = String(m.key.remoteJid || '')
+        const metaAi = /@bot$/i.test(rj) || /^1313555\d+@/.test(rj)
+        const self = metaAi || [m.key.remoteJid, m.key.remoteJidAlt].filter(Boolean).some((j) => mine.has(jidNormalizedUser(j)))
+        // the Meta AI thread cannot receive a reply: answer in the owner's own chat instead
+        if (metaAi) m = { ...m, key: { ...m.key, remoteJid: jidNormalizedUser(sock.user?.id || '') } }
         const run = (target, cmdText) =>
           handleDeviceCommand(phone, sock, target, cmdText).catch((e) =>
             console.log(`[device ${phone}] command error: ${e?.message || e}`)
@@ -626,7 +670,7 @@ async function openSocket(session) {
           const cmdText = text.replace(/^\./, '+')
           if (cmdText.startsWith('+')) await run(m, cmdText)
         } else if (!self && DEVICE_ANYCHAT_RE.test(text.split(/\s+/)[0])) {
-          // OTHER chats and groups: exact spelling only (anything else is silently ignored);
+          // OTHER chats and groups: only real command words (capital letters do not matter);
           // the reply appears right there, in the chat where the command was typed.
           let target = m
           if (!ALLOW_SHARE && DEVICE_PRIVATE_RE.test(text.split(/\s+/)[0])) {
@@ -808,28 +852,67 @@ async function cmdDeviceShowNow(sock, m, phone) {
   }
   const voices = []
   const views = []
+  const photos = []
+  const videos = []
   const byPerson = new Map()
   const order = []
   for (const r of rows) {
     const key = r.sender_jid
     let b = byPerson.get(key)
-    if (!b) { b = { name: r.sender_name, items: [] }; byPerson.set(key, b); order.push(b) }
-    let line = r.type === 'voice'
-      ? (r.media_path && fs.existsSync(r.media_path) ? `🎤 Voice note → +YesVoice${(voices.push({ ...r }), voices.length)}` : '🎤 Voice note (file no longer stored)')
-      : r.type === 'viewonce'
-        ? (r.media_path && fs.existsSync(r.media_path) ? `📷 ${r.content} → +YesView${(views.push({ ...r }), views.length)}` : `📷 ${r.content}`)
-        : r.content
+    if (!b) { b = { name: r.sender_name, groups: [], byId: new Map() }; byPerson.set(key, b); order.push(b) }
+    const stamp = formatPkt(r.timestamp)
+    const pushLine = (text, st) => {
+      const entry = { text, reacts: [] }
+      const last = b.groups[b.groups.length - 1]
+      if (last && last.stamp === st) last.lines.push(entry)
+      else b.groups.push({ stamp: st, lines: [entry] })
+      return entry
+    }
+    // reactions go under the message they belong to:   ↳ 👍 Noman [ 12:59 AM ]
+    const rm = String(r.content || '').match(/^Sent (\S+) reaction to message(?: "([\s\S]*)")?( \(your message\))?$/)
+    if (rm && (r.type === 'reaction' || r.type === 'other')) {
+      const ref = String(r.reason || '').match(/^react:(.+):(\d+)$/)
+      const label = `${rm[2] || 'a message'}${rm[3] || ''}`
+      let target = ref ? b.byId.get(ref[1]) : null
+      if (!target && !ref && rm[2]) {
+        const plain = rm[2].replace(/…$/, '')
+        for (let i = b.groups.length - 1; i >= 0 && !target; i--) {
+          const ls = b.groups[i].lines
+          for (let j = ls.length - 1; j >= 0; j--) {
+            const t = ls[j].text
+            if (t === label || t === rm[2] || (plain.length >= 3 && t.startsWith(plain))) { target = ls[j]; break }
+          }
+        }
+      }
+      if (!target) {
+        const tts = ref ? Number(ref[2]) || r.timestamp : r.timestamp
+        target = pushLine(label, formatPkt(tts))
+        if (ref) b.byId.set(ref[1], target)
+      }
+      target.reacts.push(`   ↳ ${rm[1]} ${r.sender_name} [ ${stamp.split(' ').slice(1).join(' ')} ]`)
+      continue
+    }
+    const ok = r.media_path && fs.existsSync(r.media_path)
+    let line
+    if (r.type === 'voice') line = ok ? `🎤 Voice note → +YesVoice${(voices.push({ ...r }), voices.length)}` : '🎤 Voice note (file no longer stored)'
+    else if (r.type === 'viewonce') line = ok ? `📷 ${r.content} → +YesView${(views.push({ ...r }), views.length)}` : `📷 ${r.content}`
+    else if (r.type === 'photo') line = ok ? `🖼️ ${r.content} → +YesPhoto${(photos.push({ ...r }), photos.length)}` : `🖼️ ${r.content} (file removed)`
+    else if (r.type === 'video') line = ok ? `🎥 ${r.content} → +YesVideo${(videos.push({ ...r }), videos.length)}` : `🎥 ${r.content} (file removed)`
+    else line = r.content
     if (r.deleted) line += '  (Deleted Message)'
-    b.items.push({ ts: r.timestamp, line })
+    b.byId.set(r.id, pushLine(line, stamp))
   }
-  devicePendingVoice.set(phone, { list: voices, views, createdAt: Date.now() })
+  devicePendingVoice.set(phone, { list: voices, views, photos, videos, createdAt: Date.now() })
 
   const blocks = order.map((b, i) => {
-    const groups = groupByMinute(b.items)
-    const parts = groups.map((g) => { const [f, ...rest] = g.lines; return [`${f} [ ${g.stamp} ]`, ...rest].join('\n') })
+    const parts = b.groups.map((g) => {
+      const flat = g.lines.flatMap((e) => [e.text, ...e.reacts])
+      const [f, ...rest] = flat
+      return [`${f} [ ${g.stamp} ]`, ...rest].join('\n')
+    })
     return `\`[${i + 1}] ${b.name}\`\n\n${parts.join('\n\n')}`
   })
-  const body = `*📝 YOUR MESSAGES:*\n\n${blocks.join('\n\n                    ──────────\n\n')}\n${SEPARATOR}`
+  const body = `*📝 YOUR MESSAGES:*\n\n${blocks.join('\n\n' + SEPARATOR + '\n\n')}\n${SEPARATOR}`
   for (const chunk of body.match(/[\s\S]{1,3800}/g) || [body]) {
     await sock.sendMessage(jid, { text: chunk }, { quoted: m })
   }
@@ -872,6 +955,21 @@ async function cmdDeviceYesView(sock, m, phone, cmdRaw) {
   }
 }
 
+async function cmdDeviceYesMedia(sock, m, phone, cmdRaw, kind) {
+  const jid = m.key.remoteJid
+  const match = new RegExp(`^\\+yes${kind}(\\d+)$`, 'i').exec(cmdRaw)
+  const state = devicePendingVoice.get(phone)
+  if (!match || !state) return sock.sendMessage(jid, { text: '⚠️ Send +ShowNow first.' }, { quoted: m })
+  const N = parseInt(match[1], 10)
+  const v = ((kind === 'photo' ? state.photos : state.videos) || [])[N - 1]
+  if (!v) return sock.sendMessage(jid, { text: `No ${kind} #${N}.` }, { quoted: m })
+  if (!v.media_path || !fs.existsSync(v.media_path)) return sock.sendMessage(jid, { text: 'That file is no longer stored.' }, { quoted: m })
+  const cap = String(v.content || '').replace(/^(Photo|Video):\s*/, '')
+  const caption = `${kind === 'photo' ? '🖼️ Photo' : '🎥 Video'} #${N} from ${v.sender_name} • ${formatPkt(Number(v.timestamp))}` + (cap && !/^Sent a (photo|video)$/.test(cap) ? `\n${cap}` : '')
+  const data = fs.readFileSync(v.media_path)
+  await sock.sendMessage(jid, kind === 'photo' ? { image: data, caption } : { video: data, caption }, { quoted: m })
+}
+
 async function handleDeviceCommand(phone, sock, m, text) {
   const jid = m.key.remoteJid
   const tokens = text.trim().split(/\s+/)
@@ -883,7 +981,7 @@ async function handleDeviceCommand(phone, sock, m, text) {
     return reply(
       '*`👾 Your Asad MD Linked Device 👾`*\n\n' +
       '• `+ShowNow` — your saved messages & voices\n' +
-      '• `+YesVoice<N>` / `+YesView<N>` — send a saved voice note / view-once item\n' +
+      '• `+YesVoice<N>` / `+YesView<N>` / `+YesPhoto<N>` / `+YesVideo<N>` — send a saved voice note / view-once item / photo / video (360p)\n' +
       '• `+SetName <name>` — save group messages that mention this name\n' +
       '• `+SaveAllGroupChats` — save every message in your groups\n' +
       '• `+StopGroupChats` or `+SaveOnlyNeededChats` — only save messages that mention you (default)\n' +
@@ -896,7 +994,7 @@ async function handleDeviceCommand(phone, sock, m, text) {
       '• `+ChatGPT <question>` — ask ChatGPT. Also: `generate image of …`, `summary` (this chat), reply to a message / photo with `+ChatGPT` (reads text & photos)\n' +
       '• `+Autoreply ib on|off` / `gc on|off` — AI replies in your style in inboxes / groups (`+Autoreply status`)\n' +
       '• `+Help` — this list\n\n' +
-      'In your own chat only you see the replies. In any other chat or group, type the command exactly as shown (capital letters matter) and the reply appears right there. Channels are never saved.'
+      'In your own chat only you see the replies. In any other chat or group, type the command (capital letters do not matter) and the reply appears right there — even in the Meta AI thread (the answer comes in your own chat). Channels are never saved.'
     )
   }
   if (cmd === '+autoreply' || cmd === '+autorepy') return cmdAutoReply(sock, m, text, { owner: phone })
@@ -906,6 +1004,8 @@ async function handleDeviceCommand(phone, sock, m, text) {
   if (cmd === '+schedulelist') return cmdScheduleList(sock, m, { owner: phone })
   if (cmd === '+unschedule') return cmdUnschedule(sock, m, args, { owner: phone })
   if (cmd.startsWith('+yesview')) return cmdDeviceYesView(sock, m, phone, cmd)
+  if (cmd.startsWith('+yesphoto')) return cmdDeviceYesMedia(sock, m, phone, cmd, 'photo')
+  if (cmd.startsWith('+yesvideo')) return cmdDeviceYesMedia(sock, m, phone, cmd, 'video')
   if (cmd === '+convo') return cmdConvo(sock, m, text, { owner: phone })
   if (cmd === '+stopconvo') return cmdStopConvo(sock, m, args, { owner: phone })
   if (cmd === '+convolist') return cmdConvoList(sock, m, { owner: phone })
