@@ -38,7 +38,8 @@ import {
 } from './convo.js'
 
 const logger = pino({ level: 'silent' })
-const SEPARATOR = '                   ─────────'
+// the small line at the end: ASADMD_SEP_PAD = number of leading spaces (move it left/right)
+const SEPARATOR = ' '.repeat(Number.isFinite(Number(process.env.ASADMD_SEP_PAD)) && process.env.ASADMD_SEP_PAD !== undefined && process.env.ASADMD_SEP_PAD !== '' ? Number(process.env.ASADMD_SEP_PAD) : 17) + '─────────'
 
 const MAX_DEVICES = (() => {
   const n = Number(process.env.ASADMD_MAX_DEVICES)

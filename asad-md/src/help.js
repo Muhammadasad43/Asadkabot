@@ -20,7 +20,8 @@ export const COMMANDS = {
       '*Then:*\n' +
       '```+YesVoice1``` sends voice note 1\n' +
       '```+YesView1``` sends view-once item 1\n' +
-      '```+YesPhoto1``` sends saved photo 1',
+      '```+YesPhoto1``` sends saved photo 1\n' +
+      '```+YesVideo1``` sends saved video 1',
   },
   yesvoice: {
     name: '+YesVoice<N>',
@@ -32,6 +33,18 @@ export const COMMANDS = {
       'The list stays valid for 30 minutes; after that, send +ShowNow again.\n\n' +
       '*Usage:*\n```+YesVoice<N>```\n\n' +
       '*Examples:*\n```+YesVoice1```\n```+YesVoice3```',
+  },
+  yesvideo: {
+    name: '+YesVideo<N>',
+    short: 'Sends you a saved video from the last +ShowNow list.',
+    help:
+      '*📌 +YesVideo<N>*\n' +
+      'Sends you the saved video with the number N from your last +ShowNow list.\n' +
+      'Videos are saved as small 360p copies to keep the server light, so they look less sharp than the original. The oldest ones are deleted when the video storage is full.\n' +
+      'Send +ShowNow first, because the numbers come from that list.\n' +
+      'The list stays valid for 30 minutes; after that, send +ShowNow again.\n\n' +
+      '*Usage:*\n```+YesVideo<N>```\n\n' +
+      '*Examples:*\n```+YesVideo1```\n```+YesVideo2```',
   },
   yesphoto: {
     name: '+YesPhoto<N>',

@@ -7,6 +7,7 @@
 //   +YesVoice<N>              — send voice note N from the last +ShowNow
 //   +YesView<N>               — send view-once item N from the last +ShowNow
 //   +YesPhoto<N>              — send saved photo N from the last +ShowNow
+//   +YesVideo<N>              — send saved video N from the last +ShowNow
 //   +Schedule <num> "msg" [time] — schedule a message (see schedule.js)
 //   +Schedule early=<ms> / delay=<ms> — send scheduled messages early/late
 //   +ScheduleList / +Unschedule <N> — list / cancel scheduled messages
@@ -60,9 +61,10 @@ function sameChat(a, b) {
 
 const BATCH_TTL_MS = 30 * 60 * 1000
 const CONFIRM_TTL_MS = 60 * 1000
-const SEPARATOR = '                   ─────────'
+// the small line at the end: ASADMD_SEP_PAD = number of leading spaces (move it left/right)
+const SEPARATOR = ' '.repeat(Number.isFinite(Number(process.env.ASADMD_SEP_PAD)) && process.env.ASADMD_SEP_PAD !== undefined && process.env.ASADMD_SEP_PAD !== '' ? Number(process.env.ASADMD_SEP_PAD) : 17) + '─────────'
 // Short centered divider between different people's messages
-const CENTER_LINE = '                    ──────────'
+const CENTER_LINE = SEPARATOR
 
 // ─── helpers ────────────────────────────────────────────────────────────
 function pad(n) {
@@ -132,12 +134,15 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId = new Map()) {
+function displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId = new Map(), videoIndexByMsgId = new Map()) {
   let line
   if (r.type === 'text') {
     line = r.content
   } else if (r.type === 'voice') {
     line = voiceIndexByMsgId.has(r.id) ? `🎤 Voice note (#${voiceIndexByMsgId.get(r.id)})` : '🎤 Voice note (no longer on the server)'
+  } else if (r.type === 'video' && videoIndexByMsgId.has(r.id)) {
+    const cap = String(r.content || '').replace(/^Video:\s*/, '')
+    line = `🎬 Video (#${videoIndexByMsgId.get(r.id)})${r.content && r.content !== 'Sent a video' && cap ? ': ' + cap : ''}`
   } else if (r.type === 'photo' && photoIndexByMsgId.has(r.id)) {
     const cap = String(r.content || '').replace(/^Photo:\s*/, '')
     line = `🖼️ Photo (#${photoIndexByMsgId.get(r.id)})${r.content && r.content !== 'Sent a photo' && cap ? ': ' + cap : ''}`
@@ -211,6 +216,16 @@ async function cmdShowNow(sock, m) {
     }
   }
 
+  const videoList = []
+  const videoIndexByMsgId = new Map()
+  for (const r of all) {
+    if (r.type === 'video' && r.media_path && fs.existsSync(r.media_path)) {
+      const idx = videoList.length + 1
+      videoList.push({ index: idx, id: r.id, sender_name: r.sender_name, timestamp: r.timestamp, media_path: r.media_path, content: r.content })
+      videoIndexByMsgId.set(r.id, idx)
+    }
+  }
+
   const viewOnceList = []
   const viewOnceIndexByMsgId = new Map()
   for (const r of all) {
@@ -269,7 +284,7 @@ async function cmdShowNow(sock, m) {
       target.reacts.push(`   ↳ ${rm[1]} ${r.sender_name} [ ${stamp.split(' ').slice(1).join(' ')} ]`)
       continue
     }
-    const entry = pushLine(displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId), stamp)
+    const entry = pushLine(displayLineFor(r, voiceIndexByMsgId, viewOnceIndexByMsgId, photoIndexByMsgId, videoIndexByMsgId), stamp)
     block.byId.set(r.id, entry)
   }
 
@@ -341,7 +356,7 @@ async function cmdShowNow(sock, m) {
     if (i < chunks.length - 1) await sleep(500)
   }
 
-  pendingVoiceBatch = { voiceList, viewOnceList, photoList, chatJid: jid, createdAt: Date.now() }
+  pendingVoiceBatch = { voiceList, viewOnceList, photoList, videoList, chatJid: jid, createdAt: Date.now() }
   console.log(`[cmd] +ShowNow — served ${all.length} messages, ${voiceList.length} voices, ${viewOnceList.length} view-once`)
 }
 
@@ -483,6 +498,43 @@ async function cmdYesPhoto(sock, m, cmdRaw) {
   const caption = `🖼️ Photo #${N} from ${record.sender_name} • ${formatDisplayTime(record.timestamp)}` + (cap && cap !== 'Sent a photo' ? `\n${cap}` : '')
   await sock.sendMessage(jid, { image: { url: record.media_path }, caption }, { quoted: m })
   console.log(`[cmd] +YesPhoto${N} — sent photo #${N}`)
+}
+
+// ─── +YesVideo<N> ───────────────────────────────────────────────────────
+async function cmdYesVideo(sock, m, cmdRaw) {
+  const jid = m.key.remoteJid
+  const match = cmdRaw.match(/^\+yesvideo(\d+)$/i)
+  if (!match) {
+    await sock.sendMessage(jid, { text: applyPrefix('Give a video number, for example *+YesVideo1*.') }, { quoted: m })
+    return
+  }
+  const N = parseInt(match[1], 10)
+  if (!pendingVoiceBatch || !sameChat(pendingVoiceBatch.chatJid, jid)) {
+    await sock.sendMessage(jid, { text: 'Send ShowNow first to load the video list.' }, { quoted: m })
+    return
+  }
+  if (Date.now() - pendingVoiceBatch.createdAt > BATCH_TTL_MS) {
+    await sock.sendMessage(jid, { text: 'Video list expired. Send ShowNow again to refresh.' }, { quoted: m })
+    return
+  }
+  const list = pendingVoiceBatch.videoList || []
+  if (!list.length) {
+    await sock.sendMessage(jid, { text: 'No saved videos in the last ShowNow result.' }, { quoted: m })
+    return
+  }
+  if (N < 1 || N > list.length) {
+    await sock.sendMessage(jid, { text: `No video #${N}. You have ${list.length}: try YesVideo1 to YesVideo${list.length}.` }, { quoted: m })
+    return
+  }
+  const record = await store.getMessageById(list[N - 1].id)
+  if (!record || !record.media_path || !fs.existsSync(record.media_path)) {
+    await sock.sendMessage(jid, { text: `Video #${N} was removed from the server to free space.` }, { quoted: m })
+    return
+  }
+  const cap = String(record.content || '').replace(/^Video:\s*/, '')
+  const caption = `🎬 Video #${N} from ${record.sender_name} • ${formatDisplayTime(record.timestamp)} (360p copy)` + (cap && cap !== 'Sent a video' ? `\n${cap}` : '')
+  await sock.sendMessage(jid, { video: { url: record.media_path }, mimetype: 'video/mp4', caption }, { quoted: m })
+  console.log(`[cmd] +YesVideo${N} — sent video #${N}`)
 }
 
 // ─── +DeleteAllChat ─────────────────────────────────────────────────────
@@ -653,13 +705,13 @@ async function cmdSaveGroups(sock, m, on) {
 // Commands typed in OTHER people's chats are strict: exact spelling/casing and
 // "-help" only. Anything else (like "+1") is silently ignored there.
 const STRICT_RE =
-  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|YesPhoto|SendVoice)\d+)$/
+  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|(?:YesVoice|YesView|YesPhoto|YesVideo|SendVoice)\d+)$/
 
 // Safe mode only (ASADMD_ALLOW_SHARE_IN_GROUPS=0): these show or change MY data,
 // so outside my own chat they answer in my own chat. By default every command
 // answers in the chat where it was typed.
 const PRIVATE_KEYS = new Set([
-  'shownow', 'yesvoice', 'yesview', 'yesphoto', 'schedule', 'schedulelist',
+  'shownow', 'yesvoice', 'yesview', 'yesphoto', 'yesvideo', 'schedule', 'schedulelist',
   'unschedule', 'deleteallchat', 'deleteallvoice', 'takegroupid',
   'convo', 'stopconvo', 'convolist',
 ])
@@ -713,6 +765,8 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
       await cmdShowNow(sock, target)
     } else if (cmd.startsWith('+yesvoice')) {
       await cmdYesVoice(sock, target, cmdRaw)
+    } else if (cmd.startsWith('+yesvideo')) {
+      await cmdYesVideo(sock, target, cmdRaw)
     } else if (cmd.startsWith('+yesphoto')) {
       await cmdYesPhoto(sock, target, cmdRaw)
     } else if (cmd.startsWith('+yesview')) {

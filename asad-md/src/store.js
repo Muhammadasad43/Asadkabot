@@ -307,6 +307,16 @@ export const store = {
     return r
   },
 
+  // a video that finished shrinking in the background
+  async setMedia(id, filePath) {
+    const r = local.get(String(id))
+    if (!r) return false
+    local.set(r.id, { ...r, media_path: filePath })
+    dirty.add(r.id)
+    persistLater()
+    return true
+  },
+
   // used when a stored media file is deleted to free disk space
   async clearMedia(filePath) {
     const base = path.basename(String(filePath))

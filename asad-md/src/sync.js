@@ -52,7 +52,7 @@ export function flushEverything(reason = 'sync') {
 }
 
 // ─── media cleanup (oldest first) ──────────────────────────────────────
-const MEDIA_DIRS = ['./media/voice', './media/viewonce', './media/photo']
+const MEDIA_DIRS = ['./media/voice', './media/viewonce', './media/photo', './media/video']
 const MEDIA_MAX_MB = Number(process.env.ASADMD_MEDIA_MAX_MB) > 0 ? Number(process.env.ASADMD_MEDIA_MAX_MB) : 250
 const MIN_FREE_MB = Number(process.env.ASADMD_MIN_FREE_MB) > 0 ? Number(process.env.ASADMD_MIN_FREE_MB) : 150
 
@@ -65,8 +65,34 @@ function freeMb() {
   }
 }
 
+const VIDEO_MAX_MB = Number(process.env.ASADMD_VIDEO_MAX_MB_TOTAL) > 0 ? Number(process.env.ASADMD_VIDEO_MAX_MB_TOTAL) : 150
+
+// videos are the biggest files: they get their own limit, oldest deleted first, one by one
+async function pruneVideos() {
+  const dir = './media/video'
+  let names = []
+  try { names = fs.readdirSync(dir) } catch { return 0 }
+  const files = []
+  for (const n of names) {
+    const p = path.join(dir, n)
+    try { const st = fs.statSync(p); if (st.isFile()) files.push({ p, size: st.size, t: st.mtimeMs }) } catch { /* gone */ }
+  }
+  let total = files.reduce((a, f) => a + f.size, 0)
+  const limit = VIDEO_MAX_MB * 1048576
+  if (total <= limit) return 0
+  files.sort((a, b) => a.t - b.t)
+  let n = 0
+  for (const f of files) {
+    if (total <= limit * 0.9) break
+    try { fs.unlinkSync(f.p); total -= f.size; await store.clearMedia(f.p); n++ } catch { /* skip */ }
+  }
+  if (n) console.log(`[cleanup] ${n} oldest videos deleted (videos now ${(total / 1048576).toFixed(0)} MB)`)
+  return n
+}
+
 export async function pruneMedia() {
   try {
+    await pruneVideos()
     const files = []
     for (const dir of MEDIA_DIRS) {
       let names = []
@@ -110,4 +136,5 @@ export function startSync() {
   }
   setInterval(() => pruneMedia().catch(() => {}), 10 * 60_000).unref?.()
   setTimeout(() => pruneMedia().catch(() => {}), 60_000).unref?.()
+  try { fs.rmSync('./media/tmp', { recursive: true, force: true }) } catch { /* nothing to clean */ }
 }

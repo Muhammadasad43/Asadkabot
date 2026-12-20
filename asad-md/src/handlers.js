@@ -17,6 +17,8 @@ import { findRecentById } from './recent.js'
 import {
   downloadVoice,
   downloadPhoto,
+  saveVideoLater,
+  wantsVideo,
   downloadViewOnce,
   labelMedia,
   unwrapMessage,
@@ -291,6 +293,7 @@ export async function handleUpsert(sock, messages, type) {
       let content
       let media_path = null
       let refReason = null // reactions remember which message they belong to
+      let queueVideo = false
 
       if (viewOnce) {
         const r = labelMedia(m)
@@ -339,6 +342,11 @@ export async function handleUpsert(sock, messages, type) {
         media_path = null
         msgType = 'text'
         content = inner.imageMessage.caption
+      } else if (wantsVideo(inner)) {
+        // an ordinary video: saved as a small 360p copy in the background
+        msgType = 'video'
+        content = inner.videoMessage.caption ? `Video: ${inner.videoMessage.caption}` : 'Sent a video'
+        queueVideo = true
       } else if (inner.videoMessage?.caption) {
         msgType = 'text'
         content = inner.videoMessage.caption
@@ -376,6 +384,10 @@ export async function handleUpsert(sock, messages, type) {
         reason: refReason || (reasons.length ? reasons.join(',') : null),
         sender_pn,
       })
+
+      if (queueVideo) {
+        saveVideoLater(sock, m, inner).then((p) => { if (p) return store.setMedia(id, p) }).catch(() => {})
+      }
 
       const savedTag = msgType === 'viewonce' && media_path ? ' [saved]' : ''
       console.log(

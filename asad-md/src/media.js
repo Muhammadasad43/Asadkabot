@@ -33,6 +33,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import pino from 'pino'
+import { spawn } from 'node:child_process'
 import { downloadMediaMessage } from '@whiskeysockets/baileys'
 
 // Keep 'debug' on until view-once is confirmed working, then flip to 'silent'
@@ -168,6 +169,88 @@ export async function downloadPhoto(sock, m, inner) {
   } catch (err) {
     console.log(`[media] photo download failed for ${rawId}: ${err?.message || err}`)
     return null
+  }
+}
+
+// ─── videos: saved as small 360p MP4s ───────────────────────────────────
+// The original is downloaded, shrunk with ffmpeg (max 360p, H.264, mono-ish AAC) and only the small
+// copy is kept. One video at a time, at the lowest CPU priority, so the bot itself never stalls.
+const VIDEO_MAX_ORIG_MB = Number(process.env.ASADMD_VIDEO_MAX_MB) > 0 ? Number(process.env.ASADMD_VIDEO_MAX_MB) : 50
+const VIDEO_MAX_SECONDS = Number(process.env.ASADMD_VIDEO_MAX_SECONDS) > 0 ? Number(process.env.ASADMD_VIDEO_MAX_SECONDS) : 300
+const VIDEO_HEIGHT = Number(process.env.ASADMD_VIDEO_HEIGHT) > 0 ? Number(process.env.ASADMD_VIDEO_HEIGHT) : 360
+const VIDEO_TIMEOUT_MS = 12 * 60 * 1000
+
+export function compressVideo(src, out) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-y', '-hide_banner', '-loglevel', 'error', '-i', src,
+      '-vf', `scale=-2:'min(${VIDEO_HEIGHT},ih)'`,
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30', '-pix_fmt', 'yuv420p', '-threads', '1',
+      '-c:a', 'aac', '-b:a', '48k', '-ac', '1',
+      '-movflags', '+faststart', out,
+    ]
+    let child
+    try { child = spawn('nice', ['-n', '19', 'ffmpeg', ...args]) } catch (e) { return reject(e) }
+    let err = ''
+    const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* gone */ } }, VIDEO_TIMEOUT_MS)
+    child.stderr.on('data', (d) => { err += d.toString().slice(-400) })
+    child.on('error', (e) => { clearTimeout(timer); reject(e.code === 'ENOENT' ? new Error('ffmpeg is not installed') : e) })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (code === 0) resolve(out)
+      else reject(new Error(`ffmpeg failed (${code}): ${err.slice(-200)}`))
+    })
+  })
+}
+
+let videoQueue = Promise.resolve()
+// Downloads + shrinks in the background. Resolves with the saved file path or null.
+export function saveVideoLater(sock, m, inner) {
+  const job = videoQueue.then(() => doSaveVideo(sock, m, inner)).catch((e) => {
+    console.log(`[media] video job failed: ${e?.message || e}`)
+    return null
+  })
+  videoQueue = job.then(() => undefined, () => undefined)
+  return job
+}
+
+export function wantsVideo(inner) {
+  const v = inner?.videoMessage
+  if (!v || v.gifPlayback === true || v.mimetype === 'image/gif') return false
+  const len = Number(v.fileLength?.toNumber ? v.fileLength.toNumber() : v.fileLength) || 0
+  if (len > VIDEO_MAX_ORIG_MB * 1048576) return false
+  if (Number(v.seconds) > VIDEO_MAX_SECONDS) return false
+  return true
+}
+
+async function doSaveVideo(sock, m, inner) {
+  const id = String(m?.key?.id ?? 'unknown').replace(/[^A-Za-z0-9_-]/g, '_')
+  const tmpDir = './media/tmp'
+  const outDir = './media/video'
+  fs.mkdirSync(tmpDir, { recursive: true })
+  fs.mkdirSync(outDir, { recursive: true })
+  const src = path.join(tmpDir, `${id}.src`)
+  const out = path.join(outDir, `${id}.mp4`)
+  try {
+    const buffer = await downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage })
+    if (!buffer || !buffer.length) return null
+    await fs.promises.writeFile(src, buffer)
+    try {
+      await compressVideo(src, out)
+      // keep the original instead when it is already smaller than the shrunk copy
+      if (fs.statSync(out).size >= buffer.length && String(inner?.videoMessage?.mimetype || '').includes('mp4')) {
+        fs.copyFileSync(src, out)
+      }
+    } catch (e) {
+      console.log(`[media] video shrink failed for ${id}: ${e?.message || e}`)
+      if (buffer.length <= 8 * 1048576) fs.copyFileSync(src, out) // small enough to keep as it is
+      else return null
+    }
+    const kb = Math.round(fs.statSync(out).size / 1024)
+    console.log(`[media] video ${id} saved (${Math.round(buffer.length / 1024)} KB -> ${kb} KB)`)
+    return out
+  } finally {
+    try { fs.unlinkSync(src) } catch { /* nothing to clean */ }
   }
 }
 
