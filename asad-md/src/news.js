@@ -1,5 +1,8 @@
 import { jidNormalizedUser } from '@whiskeysockets/baileys'
 import { pool } from './store.js'
+import { kvGet, kvSet } from './kvlocal.js'
+import { callModel } from './chatgpt.js'
+import { webContext, pageText, stripTags } from './web.js'
 
 const API_ROOT = 'https://generativelanguage.googleapis.com/v1beta'
 const FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash']
@@ -243,28 +246,35 @@ async function generateWithGeminiLegacy(prompt) {
 // No Gemini needed. Headlines come from RSS feeds; if a free AI key exists
 // (POLLINATIONS_API_KEY / GROQ_API_KEY / CEREBRAS_API_KEY, or Pollinations with no key)
 // it only rewrites those headlines into a tidy briefing. If the AI fails, plain headlines are sent.
+// Urdu first. Feeds that a host blocks are simply skipped; Google News (Urdu) is the safety net and
+// also carries Daily Pakistan even when its own feed is unreachable.
 const FEEDS = {
   Pakistan: [
+    ['Daily Pakistan', 'https://urdu.dailypakistan.com.pk/feed'],
+    ['Daily Pakistan', 'https://news.google.com/rss/search?q=site:urdu.dailypakistan.com.pk+when:2d&hl=ur&gl=PK&ceid=PK:ur'],
+    ['ایکسپریس', 'https://www.express.pk/feed/'],
+    ['اے آر وائی', 'https://urdu.arynews.tv/feed/'],
+    ['جنگ', 'https://feeds.feedburner.com/com/Yeor'],
+    ['انڈیپنڈنٹ اردو', 'https://www.independenturdu.com/rss.xml'],
+    ['گوگل نیوز', 'https://news.google.com/rss/headlines/section/topic/NATION?hl=ur&gl=PK&ceid=PK:ur'],
     ['Dawn', 'https://www.dawn.com/feeds/home'],
-    ['Express Tribune', 'https://tribune.com.pk/feed/home'],
-    ['Google News', 'https://news.google.com/rss/search?q=Pakistan+when:1d&hl=en-PK&gl=PK&ceid=PK:en'],
-    ['Geo', 'https://www.geo.tv/rss/1/1'],
   ],
   World: [
+    ['بی بی سی اردو', 'https://feeds.bbci.co.uk/urdu/rss.xml'],
+    ['گوگل نیوز', 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=ur&gl=PK&ceid=PK:ur'],
+    ['Daily Pakistan', 'https://news.google.com/rss/search?q=site:urdu.dailypakistan.com.pk+%D8%A8%DB%8C%D8%B1%D9%88%D9%86+%D9%85%D9%84%DA%A9+when:2d&hl=ur&gl=PK&ceid=PK:ur'],
+    ['انڈیپنڈنٹ اردو', 'https://www.independenturdu.com/rss.xml'],
     ['BBC', 'https://feeds.bbci.co.uk/news/world/rss.xml'],
     ['Al Jazeera', 'https://www.aljazeera.com/xml/rss/all.xml'],
-    ['Google News', 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-PK&gl=PK&ceid=PK:en'],
   ],
 }
+const COUNT = {
+  Pakistan: Math.max(3, Math.min(30, Number(process.env.ASADMD_NEWS_PK) || 14)),
+  World: Math.max(3, Math.min(30, Number(process.env.ASADMD_NEWS_WORLD) || 12)),
+}
+const SECTION_LABEL = { Pakistan: '🇵🇰 *پاکستان*', World: '🌍 *دنیا*' }
 
-const decodeXml = (t) => String(t || '')
-  .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-  .replace(/<[^>]+>/g, ' ')
-  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'")
-  .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-  .replace(/&amp;/g, '&')
-  .replace(/<[^>]+>/g, ' ')
-  .replace(/\s+/g, ' ').trim()
+const decodeXml = (t) => stripTags(t)
 
 function parseRss(xml, source) {
   const items = []
@@ -275,7 +285,9 @@ function parseRss(xml, source) {
     const time = Date.parse(decodeXml(tag('pubDate'))) || 0
     let summary = decodeXml(tag('description'))
     if (summary.toLowerCase().startsWith(title.toLowerCase().slice(0, 30))) summary = ''
-    items.push({ title, summary: summary.slice(0, 220), time, source })
+    const full = decodeXml(tag('content:encoded'))
+    const link = decodeXml(tag('link')) || ''
+    items.push({ title, summary: summary.slice(0, 300), content: full.slice(0, 6000), link, time, source })
   }
   return items
 }
@@ -289,49 +301,69 @@ async function fetchFeed([source, url]) {
   return parseRss(await res.text(), source)
 }
 
+const normTitle = (t) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim().slice(0, 45)
+
 async function collectNews() {
   const sections = {}
   const notes = []
+  const usedAnywhere = new Set()
   for (const [section, feeds] of Object.entries(FEEDS)) {
     const results = await Promise.allSettled(feeds.map(fetchFeed))
     const all = []
     results.forEach((r, i) => {
-      if (r.status === 'fulfilled') all.push(r.value.slice(0, 15))
-      else notes.push(`${feeds[i][0]}: ${r.reason?.message || r.reason}`)
+      if (r.status === 'fulfilled' && r.value.length) all.push(r.value.slice(0, 25))
+      else notes.push(`${feeds[i][0]}: ${r.status === 'rejected' ? r.reason?.message || r.reason : 'empty'}`)
     })
-    // round-robin across sources so one outlet does not dominate; newest first inside each
+    // round-robin across sources (Daily Pakistan sits first, so it contributes most), newest first inside each
+    const want = COUNT[section]
     const picked = []
-    const seen = new Set()
-    const cutoff = Date.now() - 48 * 3600_000
-    for (let i = 0; i < 15 && picked.length < 7; i++) {
+    const cutoff = Date.now() - 40 * 3600_000
+    for (let i = 0; i < 25 && picked.length < want; i++) {
       for (const list of all) {
         const it = list[i]
         if (!it || (it.time && it.time < cutoff)) continue
-        const k = it.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').slice(0, 40)
-        if (seen.has(k)) continue
-        seen.add(k)
+        const k = normTitle(it.title)
+        if (!k || usedAnywhere.has(k)) continue
+        usedAnywhere.add(k)
         picked.push(it)
-        if (picked.length >= 7) break
+        if (picked.length >= want) break
       }
     }
     sections[section] = picked
   }
+  console.log(`[news] collected ${sections.Pakistan.length} Pakistan + ${sections.World.length} World items` + (notes.length ? ` (skipped: ${notes.join(' | ').slice(0, 300)})` : ''))
   if (!sections.Pakistan.length && !sections.World.length) {
     throw new Error(`no news feed could be read (${notes.slice(0, 4).join(' | ') || 'empty'})`)
   }
   return sections
 }
 
-function plainBriefing(sections) {
+// ─── numbered list + "+News <N>" details ──────────────────────────────
+let lastNews = [] // [{ n, title, summary, content, link, source, section }]
+let lastNewsLoaded = false
+async function loadLastNews() {
+  if (lastNewsLoaded) return
+  lastNewsLoaded = true
+  try { const v = await kvGet('news_last'); if (v) lastNews = JSON.parse(v) } catch { /* none yet */ }
+}
+function rememberNews(sections) {
+  lastNews = []
+  let n = 0
+  for (const [section, items] of Object.entries(sections)) for (const it of items) lastNews.push({ n: ++n, section, ...it, content: it.content.slice(0, 4000) })
+  lastNewsLoaded = true
+  kvSet('news_last', JSON.stringify(lastNews)).catch(() => {})
+}
+
+function urduBriefing(sections) {
+  let n = 0
   const lines = []
   for (const [section, items] of Object.entries(sections)) {
     if (!items.length) continue
-    lines.push(`*${section === 'Pakistan' ? '🇵🇰 Pakistan' : '🌍 World'}*`)
-    for (const it of items) {
-      lines.push(`• *${it.title}*${it.summary ? `\n  ${it.summary.slice(0, 160)}` : ''} _(${it.source})_`)
-    }
+    lines.push(SECTION_LABEL[section] || `*${section}*`, '')
+    for (const it of items) lines.push(`*${++n}.* ${it.title}  _(${it.source})_`)
     lines.push('')
   }
+  lines.push('ℹ️ کسی خبر کی تفصیل کے لیے نمبر کے ساتھ لکھیں: *+News 5*')
   return lines.join('\n').trim()
 }
 
@@ -369,11 +401,60 @@ async function aiSummarise(sections) {
   return null
 }
 
-// drop-in replacement for the old Gemini call: returns { text, sources }
+// returns { text, sources }: a numbered Urdu list (no AI needed, so it never fails because of a quota)
 async function generateWithGemini() {
   const sections = await collectNews()
-  const text = (await aiSummarise(sections)) || plainBriefing(sections)
-  return { text, sources: [] }
+  rememberNews(sections)
+  return { text: urduBriefing(sections), sources: [] }
+}
+
+// +News <N>: the story in detail, in Urdu
+export async function cmdNewsDetail(sock, m, n) {
+  const jid = m.key.remoteJid
+  await loadLastNews()
+  if (!lastNews.length) {
+    await sock.sendMessage(jid, { text: '⚠️ Pehle news mangwao: *+NewsNow*, phir *+News 5* likho.' }, { quoted: m })
+    return
+  }
+  const it = lastNews.find((x) => x.n === n)
+  if (!it) {
+    await sock.sendMessage(jid, { text: `⚠️ News number ${n} nahi mila. Abhi 1 se ${lastNews.length} tak hain.` }, { quoted: m })
+    return
+  }
+  await sock.sendMessage(jid, { text: `📰 Khabar ${n} ki tafseel nikal raha hoon…` }, { quoted: m })
+  try {
+    // 1) text from the feed, 2) the article page itself, 3) a live search on the headline
+    let body = it.content && it.content.length > 500 ? it.content : ''
+    if (!body && it.link && !/news\.google\.com/.test(it.link)) {
+      body = await pageText(it.link, 5000).catch(() => '')
+    }
+    let extra = ''
+    if (body.length < 700) {
+      const w = await webContext(it.title, { pages: 2, maxChars: 7000 }).catch(() => null)
+      extra = w ? w.text : ''
+    }
+    const material = [
+      `HEADLINE: ${it.title}`, `SOURCE: ${it.source}`, it.summary ? `SUMMARY: ${it.summary}` : '',
+      body ? `ARTICLE TEXT:\n${body.slice(0, 5000)}` : '', extra,
+    ].filter(Boolean).join('\n\n')
+    let answer
+    try {
+      answer = await callModel([
+        { role: 'system', content: 'Tum Pakistani news reader ho. Sirf diye gaye matn ki bunyad par jawab do, apni taraf se koi baat mat banao. Jawab saaf, aasaan URDU (Urdu script) mein likho. WhatsApp formatting: sirf *bold*.' },
+        { role: 'user', content: `Is khabar ki poori tafseel likho: 8 se 12 chhoti satron mein, aham tafseelat (kaun, kya, kab, kahan, kyun) ke saath. Aakhir mein ek satr mein nateeja. Agar matn mein tafseel kam ho to saaf likho ke itni hi maloomat mili.
+
+${material}` },
+      ], { timeout: 90_000 })
+    } catch (e) {
+      console.log(`[news] detail AI failed: ${e?.message || e}`)
+      answer = body.slice(0, 1800) || it.summary || 'Is khabar ki tafseel is waqt nahi mil saki.'
+    }
+    const link = it.link && !/news\.google\.com/.test(it.link) ? `\n🔗 ${it.link}` : ''
+    const text = `📰 *${n}. ${it.title}*\n\n${answer}\n\n_${it.source}_${link}`
+    for (const part of splitMessage(text, 3500)) await sock.sendMessage(jid, { text: part })
+  } catch (e) {
+    await sock.sendMessage(jid, { text: `⚠️ Tafseel nahi mil saki (${String(e?.message || e).slice(0, 200)}).` }, { quoted: m })
+  }
 }
 
 function buildNewsPrompt() {

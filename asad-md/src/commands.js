@@ -44,7 +44,7 @@ import { cmdLinkDevice, cmdDelinkDevice, cmdLinkedDevices } from './devices.js'
 import { cmdBackup } from './backup.js'
 import { setSaveAllGroups } from './handlers.js'
 import { cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList } from './convo.js'
-import { cmdNewsTime, cmdNewsNow } from './news.js'
+import { cmdNewsTime, cmdNewsNow, cmdNewsDetail } from './news.js'
 import { applyPrefix, getPrefix, setPrefix, validatePrefix, DEFAULT_PREFIX } from './settings.js'
 
 let pendingVoiceBatch = null // { voiceList, viewOnceList, chatJid, createdAt }
@@ -707,7 +707,7 @@ async function cmdSaveGroups(sock, m, on) {
 // Every real command works in ANY chat, group or inbox I type it in (capital letters do not matter).
 // Only a real command word counts, so a stray "+1" in someone's chat is ignored.
 const STRICT_RE =
-  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|Autorepy|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|NewsNow|NewsTime|Backup|ChangePrefix|ResetPrefix|(?:YesVoice|YesView|YesPhoto|YesVideo|SendVoice)\d+)$/i
+  /^\+(?:ShowNow|Help|Schedule|ScheduleList|Unschedule|DeleteAllChat|DeleteAllVoice|ChatGPT|Autoreply|Autorepy|ChatHistory|SendVoiceAll|TakeGroupID|Convo|StopConvo|ConvoList|SaveAllGroupChats|SaveOnlyNeededChats|LinkDevice|DelinkDevice|LinkedDevices|NewsNow|NewsTime|News|News\d+|Backup|ChangePrefix|ResetPrefix|(?:YesVoice|YesView|YesPhoto|YesVideo|SendVoice)\d+)$/i
 
 // Safe mode only (ASADMD_ALLOW_SHARE_IN_GROUPS=0): these show or change MY data,
 // so outside my own chat they answer in my own chat. By default every command
@@ -799,6 +799,11 @@ export async function handleCommand(sock, m, text, ctx = { self: true }) {
       await cmdNewsTime(sock, m, args)
     } else if (cmd === '+newsnow') {
       await cmdNewsNow(sock, m)
+    } else if (/^\+news\d*$/.test(cmd)) {
+      // +News 5  /  +News5  = that story in detail;  +News alone = the briefing
+      const num = parseInt(cmd.replace(/\D/g, '') || String(args[0] || ''), 10)
+      if (Number.isFinite(num) && num > 0) await cmdNewsDetail(sock, m, num)
+      else await cmdNewsNow(sock, m)
     } else if (cmd === '+linkdevice') {
       await cmdLinkDevice(sock, m, args)
     } else if (cmd === '+delinkdevice') {

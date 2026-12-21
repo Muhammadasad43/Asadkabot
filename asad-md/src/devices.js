@@ -355,7 +355,7 @@ async function handleDeviceUpsert(phone, sock, row, messages) {
       const timestamp = Number(m.messageTimestamp) * 1000
 
       // copy any media into the owner's own chat right away
-      vaultForward(sock, m, { from: sender_name, chat: nonInbox ? chat_name : '', ts: timestamp, isGroup: nonInbox })
+      vaultForward(sock, m, { from: sender_name, chat: nonInbox ? chat_name : '', ts: timestamp, isGroup: nonInbox, owner: phone })
 
       let msgType, content, media_path = null
       let refReason = null

@@ -260,6 +260,15 @@ export const COMMANDS = {
       'If it fails, you get the exact reason.\n\n' +
       '*Usage:*\n```+NewsNow```',
   },
+  news: {
+    name: '+News <number>',
+    short: 'Shows one numbered news story in detail (Urdu).',
+    help:
+      '*📌 +News <number>*\n' +
+      'The news briefing is numbered. Write the number of a story to get its full details in Urdu (read from the article / live internet).\n\n' +
+      '*Usage:*\n```+News 5```\n```+News5```\n\n' +
+      '*Related:* +NewsNow, +NewsTime',
+  },
   linkdevice: {
     name: '+LinkDevice <number>',
     short: 'Links someone else\u2019s own WhatsApp as a separate, scoped device.',

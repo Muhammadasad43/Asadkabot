@@ -13,6 +13,7 @@ import pino from 'pino'
 import { downloadMediaMessage, normalizeMessageContent } from '@whiskeysockets/baileys'
 import { applyPrefix } from './settings.js'
 import { getRecent } from './recent.js'
+import { wantsWeb, webContext, pktNow } from './web.js'
 
 const logger = pino({ level: 'silent' })
 const CHAT_URL = 'https://gen.pollinations.ai/v1/chat/completions'
@@ -323,11 +324,27 @@ export async function cmdChatGPT(sock, m, text, ctx = {}) {
       content.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${b.toString('base64')}` } })
     }
 
+    // live internet: look the question up first, so the answer is current (not older than the model)
+    let web = null
+    const forceWeb = /^web\s+/i.test(query)
+    if (!images.length && query && (forceWeb || wantsWeb(query))) {
+      const q = query.replace(/^web\s+/i, '')
+      web = await Promise.race([
+        webContext(q),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('search timed out')), 20_000)),
+      ]).catch((e) => { console.log(`[cmd] +ChatGPT web search failed: ${e?.message || e}`); return null })
+      if (web) userText = `${web.text}\n\n${userText.replace(/^User request: web\s+/i, 'User request: ')}`
+    }
+    const system = SYSTEM_PROMPT +
+      ` Today is ${pktNow()}.` +
+      (web ? ' You were given WEB RESULTS fetched live just now: they are newer than your training, so trust them over memory for anything recent. Answer from them, say which source (site name) a key fact came from, and if they do not contain the answer, say so honestly instead of guessing.' : '')
+
     const answer = await callModel([
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: system },
       { role: 'user', content: images.length ? content : userText },
-    ])
-    await say(`🤖 ${answer}`)
+    ], { timeout: 120_000 })
+    const hosts = web ? [...new Set(web.sources.map((x) => { try { return new URL(x.url).hostname.replace(/^www\./, '') } catch { return '' } }).filter(Boolean))].slice(0, 3) : []
+    await say(`🤖 ${answer}` + (hosts.length ? `\n\n🔎 _${hosts.join(' • ')}_` : ''))
     console.log(`[cmd] +ChatGPT answered (${answer.length} chars${images.length ? `, ${images.length} image(s)` : ''})`)
   } catch (e) {
     console.log(`[cmd] +ChatGPT failed: ${e?.message || e}`)
