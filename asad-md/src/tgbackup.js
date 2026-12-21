@@ -23,7 +23,8 @@ const TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim()
 const CHAT = (process.env.TELEGRAM_CHAT_ID || '').trim()
 export const TG_BACKUP_ON = !!(TOKEN && CHAT) && String(process.env.ASADMD_TG_BACKUP ?? '1') !== '0'
 const PART_BYTES = 14 * 1024 * 1024 // Bot API can download files up to 20 MB
-const FILES = ['auth.json', 'messages.json', 'kv.json']
+const FIXED_FILES = ['auth.json', 'messages.json', 'kv.json', 'devices.json']
+const isStateFile = (f) => FIXED_FILES.includes(f) || /^devmsgs-\d+\.json$/.test(f)
 const MAGIC = 'ASADMD_BACKUP '
 
 const api = (m) => `https://api.telegram.org/bot${TOKEN}/${m}`
@@ -60,8 +61,10 @@ function decrypt(buf) {
 
 function readState() {
   const files = {}
-  for (const f of FILES) {
-    try { files[f] = fs.readFileSync(path.join(DATA_DIR, f), 'utf8') } catch { /* not created yet */ }
+  let names = []
+  try { names = fs.readdirSync(DATA_DIR).filter(isStateFile).sort() } catch { /* no data folder yet */ }
+  for (const f of names) {
+    try { files[f] = fs.readFileSync(path.join(DATA_DIR, f), 'utf8') } catch { /* gone */ }
   }
   return files
 }
@@ -142,12 +145,16 @@ export async function tgRestore(found) {
   const payload = JSON.parse(zlib.gunzipSync(decrypt(Buffer.concat(chunks))).toString('utf8'))
   fs.mkdirSync(DATA_DIR, { recursive: true })
   for (const [name, text] of Object.entries(payload.files || {})) {
-    if (!FILES.includes(name)) continue
+    if (!isStateFile(name)) continue
     let obj
     try { obj = JSON.parse(text) } catch { continue }
     if (name === 'auth.json') obj.dirty = Object.keys(obj.keys || {})
     else if (name === 'messages.json') obj.dirty = (obj.rows || []).map((r) => r.id)
     else if (name === 'kv.json') obj.dirty = Object.keys(obj.data || {})
+    else if (name === 'devices.json') {
+      obj.dirtyDev = Object.keys(obj.devices || {})
+      obj.dirtyAuth = Object.keys(obj.auth || {})
+    } else if (/^devmsgs-/.test(name)) obj.dirty = (obj.rows || []).map((r) => r.id)
     fs.writeFileSync(path.join(DATA_DIR, name), JSON.stringify(obj))
   }
   last = { hash: null, ids: [found.mid, ...manifest.parts.map((p) => p.mid)] }

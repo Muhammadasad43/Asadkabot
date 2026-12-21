@@ -24,7 +24,10 @@ import makeWASocket, {
   initAuthCreds,
   proto,
 } from '@whiskeysockets/baileys'
-import { pool } from './store.js'
+import {
+  restoreDevices, devSaveMessage, devGetById, devMarkDeleted, devGetAll, devWipeMessages, devCounts,
+  devList, devGet, devUpsertPending, devPatch, devAuthGet, devAuthSet, devAuthDel, devAuthWipe,
+} from './devstore.js'
 import { getLiveWaVersion } from './wa-version.js'
 import { normalizePhone, formatPkt, cmdSchedule, cmdScheduleList, cmdUnschedule, purgeSchedulesFor } from './schedule.js'
 import { downloadVoice, downloadPhoto, saveVideoLater, wantsVideo, downloadViewOnce, labelMedia, unwrapMessage, viewOnceExtension } from './media.js'
@@ -47,112 +50,29 @@ const MAX_DEVICES = (() => {
   return Number.isInteger(n) && n > 0 ? n : 3
 })()
 
-// ─── schema ─────────────────────────────────────────────────────────────
-let schemaReady = false
-async function ensureSchema() {
-  if (schemaReady) return
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS asadmd_devices (
-      phone           TEXT PRIMARY KEY,
-      name            TEXT,
-      save_all_groups INTEGER NOT NULL DEFAULT 0,
-      status          TEXT NOT NULL DEFAULT 'pending',
-      linked_by       TEXT,
-      linked_at       BIGINT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS asadmd_device_auth (
-      key        TEXT PRIMARY KEY,
-      value      JSONB NOT NULL,
-      updated_at BIGINT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS asadmd_device_messages (
-      device_phone TEXT NOT NULL,
-      id           TEXT NOT NULL,
-      chat_jid     TEXT,
-      sender_jid   TEXT,
-      sender_name  TEXT,
-      timestamp    BIGINT NOT NULL,
-      type         TEXT NOT NULL DEFAULT 'other',
-      content      TEXT,
-      media_path   TEXT,
-      deleted      INTEGER NOT NULL DEFAULT 0,
-      deleted_at   BIGINT,
-      chat_name    TEXT,
-      chat_kind    TEXT,
-      reason       TEXT,
-      PRIMARY KEY (device_phone, id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_asadmd_device_messages_phone_ts
-      ON asadmd_device_messages (device_phone, timestamp);
-  `)
-  schemaReady = true
-}
+// ─── storage: LOCAL FIRST (see devstore.js) ───────────────────────────────
+// Everything below works on the server disk / memory. Neon and Telegram only get copies
+// (at shutdown, redeploy, the safety sync and the Telegram backup timer).
 
-// ─── content compression (devices only — keeps their storage small) ─────
-function gz(text) {
-  if (text === null || text === undefined) return null
-  return zlib.gzipSync(Buffer.from(String(text), 'utf8')).toString('base64')
-}
-function gunz(b64) {
-  if (!b64) return null
-  try {
-    return zlib.gunzipSync(Buffer.from(b64, 'base64')).toString('utf8')
-  } catch {
-    return b64 // older/plain row — show as-is
-  }
-}
-
-// ─── per-device message store ────────────────────────────────────────────
 async function deviceSaveMessage(phone, msg) {
-  await ensureSchema()
-  await pool.query(
-    `INSERT INTO asadmd_device_messages
-       (device_phone, id, chat_jid, sender_jid, sender_name, timestamp, type, content, media_path, deleted, deleted_at, chat_name, chat_kind, reason)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-     ON CONFLICT (device_phone, id) DO UPDATE SET
-       content    = COALESCE(EXCLUDED.content, asadmd_device_messages.content),
-       media_path = COALESCE(EXCLUDED.media_path, asadmd_device_messages.media_path),
-       deleted    = GREATEST(asadmd_device_messages.deleted, EXCLUDED.deleted),
-       deleted_at = COALESCE(EXCLUDED.deleted_at, asadmd_device_messages.deleted_at)`,
-    [
-      phone, msg.id, msg.chat_jid, msg.sender_jid, msg.sender_name, msg.timestamp, msg.type,
-      gz(msg.content), msg.media_path, msg.deleted ? 1 : 0, msg.deleted_at ?? null,
-      msg.chat_name ?? null, msg.chat_kind ?? null, msg.reason ?? null,
-    ]
-  )
+  await restoreDevices()
+  devSaveMessage(phone, msg)
 }
-
 async function deviceGetById(phone, id) {
-  await ensureSchema()
-  const r = await pool.query(
-    'SELECT * FROM asadmd_device_messages WHERE device_phone = $1 AND id = $2',
-    [phone, id]
-  )
-  if (!r.rows[0]) return null
-  return { ...r.rows[0], content: gunz(r.rows[0].content) }
+  await restoreDevices()
+  return devGetById(phone, id)
 }
-
 async function deviceMarkDeleted(phone, id) {
-  await ensureSchema()
-  await pool.query(
-    `UPDATE asadmd_device_messages SET deleted = 1, deleted_at = $3
-     WHERE device_phone = $1 AND id = $2 AND deleted = 0`,
-    [phone, id, Date.now()]
-  )
+  await restoreDevices()
+  devMarkDeleted(phone, id)
 }
-
 export async function deviceGetAll(phone) {
-  await ensureSchema()
-  const r = await pool.query(
-    'SELECT * FROM asadmd_device_messages WHERE device_phone = $1 ORDER BY timestamp ASC',
-    [phone]
-  )
-  return r.rows.map((row) => ({ ...row, content: gunz(row.content) }))
+  await restoreDevices()
+  return devGetAll(phone)
 }
-
 async function deviceWipeMessages(phone) {
-  await ensureSchema()
-  await pool.query('DELETE FROM asadmd_device_messages WHERE device_phone = $1', [phone])
+  await restoreDevices()
+  devWipeMessages(phone)
 }
 
 // ─── per-device Baileys auth state ───────────────────────────────────────
@@ -172,96 +92,57 @@ const authKey = (phone, type, id) => `${phone}::${type}::${id}`
 const credsKey = (phone) => `${phone}::creds`
 
 async function useDeviceAuthState(phone) {
-  await ensureSchema()
-  const credsRow = await pool.query('SELECT value FROM asadmd_device_auth WHERE key = $1', [credsKey(phone)])
-  const creds = credsRow.rows[0] ? deserialize(credsRow.rows[0].value) : initAuthCreds()
+  await restoreDevices()
+  const stored = devAuthGet(credsKey(phone))
+  const creds = stored ? deserialize(stored) : initAuthCreds()
 
   const state = {
     creds,
     keys: {
       get: async (type, ids) => {
         const result = {}
-        if (!ids?.length) return result
-        const keys = ids.map((id) => authKey(phone, type, id))
-        const r = await pool.query(
-          'SELECT key, value FROM asadmd_device_auth WHERE key = ANY($1::text[])',
-          [keys]
-        )
-        const prefix = `${phone}::${type}::`
-        for (const row of r.rows) {
-          const id = row.key.slice(prefix.length)
-          let val = deserialize(row.value)
+        for (const id of ids || []) {
+          const raw = devAuthGet(authKey(phone, type, id))
+          if (raw === null || raw === undefined) continue
+          let val = deserialize(raw)
           if (type === 'app-state-sync-key' && val) val = proto.Message.AppStateSyncKeyData.fromObject(val)
           result[id] = val
         }
         return result
       },
       set: async (data) => {
-        const upKeys = [], upVals = [], delKeys = []
         for (const type of Object.keys(data || {})) {
           for (const id of Object.keys(data[type] || {})) {
             const value = data[type][id]
             const k = authKey(phone, type, id)
-            if (value === null || value === undefined) delKeys.push(k)
-            else { upKeys.push(k); upVals.push(JSON.stringify(serialize(value))) }
+            if (value === null || value === undefined) devAuthDel(k)
+            else devAuthSet(k, serialize(value))
           }
-        }
-        if (delKeys.length) await pool.query('DELETE FROM asadmd_device_auth WHERE key = ANY($1::text[])', [delKeys])
-        if (upKeys.length) {
-          await pool.query(
-            `INSERT INTO asadmd_device_auth (key, value, updated_at)
-             SELECT t.k, t.v::jsonb, $3 FROM unnest($1::text[], $2::text[]) AS t(k, v)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-            [upKeys, upVals, Date.now()]
-          )
         }
       },
     },
   }
-
-  // Saves run one after another, always writing the LATEST creds, so a slow database
-  // can never let an older snapshot overwrite a newer one.
-  let chain = Promise.resolve()
-  const writeCreds = () =>
-    pool.query(
-      `INSERT INTO asadmd_device_auth (key, value, updated_at) VALUES ($1, $2::jsonb, $3)
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-      [credsKey(phone), JSON.stringify(serialize(state.creds)), Date.now()]
-    )
-  const saveCreds = () => {
-    const run = chain.then(writeCreds, writeCreds)
-    chain = run.catch(() => {})
-    return run
-  }
-
+  const saveCreds = async () => { devAuthSet(credsKey(phone), serialize(state.creds)) }
   return { state, saveCreds }
 }
 
 async function wipeDeviceAuth(phone) {
-  await ensureSchema()
-  await pool.query('DELETE FROM asadmd_device_auth WHERE key LIKE $1', [`${phone}::%`])
+  await restoreDevices()
+  devAuthWipe(phone)
 }
 
 // ─── device settings (name / save-all-groups) ────────────────────────────
 export async function getDeviceRow(phone) {
-  await ensureSchema()
-  const r = await pool.query('SELECT * FROM asadmd_devices WHERE phone = $1', [phone])
-  return r.rows[0] || null
+  await restoreDevices()
+  return devGet(phone)
 }
 async function listDeviceRows() {
-  await ensureSchema()
-  const r = await pool.query('SELECT * FROM asadmd_devices ORDER BY linked_at ASC')
-  return r.rows
+  await restoreDevices()
+  return devList()
 }
-async function setDeviceStatus(phone, status) {
-  await pool.query('UPDATE asadmd_devices SET status = $2 WHERE phone = $1', [phone, status])
-}
-async function setDeviceName(phone, name) {
-  await pool.query('UPDATE asadmd_devices SET name = $2 WHERE phone = $1', [phone, name])
-}
-async function setDeviceSaveAll(phone, on) {
-  await pool.query('UPDATE asadmd_devices SET save_all_groups = $2 WHERE phone = $1', [phone, on ? 1 : 0])
-}
+async function setDeviceStatus(phone, status) { devPatch(phone, { status }) }
+async function setDeviceName(phone, name) { devPatch(phone, { name }) }
+async function setDeviceSaveAll(phone, on) { devPatch(phone, { save_all_groups: on ? 1 : 0 }) }
 
 // ─── live sockets ─────────────────────────────────────────────────────
 const live = new Map() // phone -> { sock }
@@ -709,7 +590,7 @@ async function createSession(row, { pairing, adminJid }) {
 }
 
 export async function startLinkedDevices() {
-  await ensureSchema()
+  await restoreDevices()
   const rows = await listDeviceRows()
   // A "pending" row after a restart has a dead code — clean it so +LinkDevice works again.
   for (const r of rows.filter((x) => x.status === 'pending')) {
@@ -743,7 +624,7 @@ export async function cmdLinkDevice(sock, m, args) {
   const myOwn = String(sock.user?.id || '').split(':')[0]
   if (digits === myOwn) return reply('⚠️ That is your own number — it is already the main device.')
 
-  await ensureSchema()
+  await restoreDevices()
   const existing = await getDeviceRow(digits)
   if (existing && existing.status === 'linked') {
     return reply(`⚠️ +${digits} is already linked. Use +DelinkDevice first to re-link.`)
@@ -759,12 +640,7 @@ export async function cmdLinkDevice(sock, m, args) {
   await stopSession(digits)
   await wipeDeviceAuth(digits)
   const row = { phone: digits, name: existing?.name ?? null, save_all_groups: existing?.save_all_groups ?? 0 }
-  await pool.query(
-    `INSERT INTO asadmd_devices (phone, status, linked_by, linked_at)
-     VALUES ($1, 'pending', $2, $3)
-     ON CONFLICT (phone) DO UPDATE SET status = 'pending', linked_by = $2, linked_at = $3`,
-    [digits, jid, Date.now()]
-  )
+  devUpsertPending(digits, jid)
 
   const session = await createSession(row, { pairing: true, adminJid: jid })
   const codePromise = new Promise((res) => (session.resolveCode = res))
@@ -793,9 +669,9 @@ export async function cmdDelinkDevice(sock, m, args) {
   const digits = normalizePhone(args.join(''))
   if (!digits) return reply('⚠️ Give a valid number. Example: +DelinkDevice 03048648492')
 
-  await ensureSchema()
+  await restoreDevices()
   const row = await getDeviceRow(digits)
-  const hasData = row && ((await pool.query('SELECT 1 FROM asadmd_device_messages WHERE device_phone = $1 LIMIT 1', [digits])).rowCount > 0)
+  const hasData = row && devCounts(digits).msgs > 0
   if (!row || (row.status === 'delinked' && !hasData)) return reply(`⚠️ +${digits} is not linked.`)
 
   await stopSession(digits, { logout: true })
@@ -810,19 +686,13 @@ export async function cmdDelinkDevice(sock, m, args) {
 
 export async function cmdLinkedDevices(sock, m) {
   const jid = m.key.remoteJid
-  await ensureSchema()
   const rows = (await listDeviceRows()).filter((r) => r.status === 'pending' || r.status === 'linked')
   if (!rows.length) {
     await sock.sendMessage(jid, { text: `No linked devices. (Limit: ${MAX_DEVICES} — set with ASADMD_MAX_DEVICES.)` }, { quoted: m })
     return
   }
   const lines = await Promise.all(rows.map(async (r, i) => {
-    const c = await pool.query(
-      `SELECT COUNT(*)::int AS msgs, COUNT(*) FILTER (WHERE type = 'voice')::int AS voices
-       FROM asadmd_device_messages WHERE device_phone = $1`,
-      [r.phone]
-    )
-    const { msgs, voices } = c.rows[0]
+    const { msgs, voices } = devCounts(r.phone)
     const online = sessions.get(r.phone)?.online ? '🟢 online' : '🔴 offline'
     return `*Device No.${i + 1}* +${r.phone}${r.name ? ` (${r.name})` : ''} — ${r.status}, ${online} — ${msgs} messages, ${voices} voices`
   }))

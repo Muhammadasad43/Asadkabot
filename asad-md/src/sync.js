@@ -14,10 +14,11 @@ import path from 'node:path'
 import { restoreMessages, flushMessages, persistMessagesNow, store, syncInfo } from './store.js'
 import { restoreAuth, flushAuth, persistAuthNow } from './auth-local.js'
 import { restoreKv, flushKv, persistKvNow } from './kvlocal.js'
+import { restoreDevices, flushDevices, persistDevicesNow } from './devstore.js'
 import { pool, DATA_DIR } from './store.js'
 import { TG_BACKUP_ON, tgBackupNow, tgLatestManifest, tgRestore, startTgBackupTimer } from './tgbackup.js'
 
-export const bootInfo = { auth: null, messages: null, kv: null, telegram: null }
+export const bootInfo = { auth: null, messages: null, kv: null, devices: null, telegram: null }
 
 // ─── which copy is newer: Neon or Telegram? ────────────────────────────
 // Neon keeps a stamp of its last complete sync; Telegram's backup note has its own time.
@@ -40,7 +41,7 @@ async function neonSyncedAt() {
 
 async function restoreFromTelegramIfBetter() {
   if (!TG_BACKUP_ON) return
-  const diskHasData = ['auth.json', 'messages.json'].some((f) => fs.existsSync(path.join(DATA_DIR, f)))
+  const diskHasData = ['auth.json', 'messages.json', 'devices.json'].some((f) => fs.existsSync(path.join(DATA_DIR, f)))
   if (diskHasData) return // a plain restart: the server disk is the newest copy
   const found = await tgLatestManifest()
   if (!found) { console.log('[boot] no Telegram backup found (yet)'); return }
@@ -60,8 +61,8 @@ export function bootRestore() {
   if (!bootPromise) {
     bootPromise = (async () => {
       await restoreFromTelegramIfBetter().catch((e) => console.log(`[boot] telegram check failed: ${e?.message || e}`))
-      const [auth, messages, kv] = await Promise.all([restoreAuth(), restoreMessages(), restoreKv()])
-      Object.assign(bootInfo, { auth, messages, kv })
+      const [auth, messages, kv, devices] = await Promise.all([restoreAuth(), restoreMessages(), restoreKv(), restoreDevices()])
+      Object.assign(bootInfo, { auth, messages, kv, devices })
       return bootInfo
     })()
   }
@@ -72,10 +73,10 @@ let flushing = null
 export function flushEverything(reason = 'sync') {
   if (flushing) return flushing
   flushing = (async () => {
-    persistAuthNow(); persistMessagesNow(); persistKvNow() // disk first: always safe
+    persistAuthNow(); persistMessagesNow(); persistKvNow(); persistDevicesNow() // disk first: always safe
     const tgPromise = tgBackupNow(reason) // Telegram copy runs at the same time, independent of Neon
     const res = {}
-    for (const [name, fn] of [['auth', flushAuth], ['messages', flushMessages], ['settings', flushKv]]) {
+    for (const [name, fn] of [['auth', flushAuth], ['messages', flushMessages], ['settings', flushKv], ['devices', flushDevices]]) {
       try {
         res[name] = await fn()
       } catch (e) {
