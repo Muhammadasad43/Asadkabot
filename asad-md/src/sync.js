@@ -14,13 +14,52 @@ import path from 'node:path'
 import { restoreMessages, flushMessages, persistMessagesNow, store, syncInfo } from './store.js'
 import { restoreAuth, flushAuth, persistAuthNow } from './auth-local.js'
 import { restoreKv, flushKv, persistKvNow } from './kvlocal.js'
+import { pool, DATA_DIR } from './store.js'
+import { TG_BACKUP_ON, tgBackupNow, tgLatestManifest, tgRestore, startTgBackupTimer } from './tgbackup.js'
 
-export const bootInfo = { auth: null, messages: null, kv: null }
+export const bootInfo = { auth: null, messages: null, kv: null, telegram: null }
+
+// ─── which copy is newer: Neon or Telegram? ────────────────────────────
+// Neon keeps a stamp of its last complete sync; Telegram's backup note has its own time.
+async function neonStamp() {
+  await pool.query('CREATE TABLE IF NOT EXISTS asadmd_sync_meta (k TEXT PRIMARY KEY, v BIGINT NOT NULL)')
+  await pool.query(`INSERT INTO asadmd_sync_meta (k, v) VALUES ('synced_at', $1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v`, [Date.now()])
+}
+// time of Neon's last complete sync; 0 = never / no table, -1 = Neon cannot be reached
+async function neonSyncedAt() {
+  try {
+    const r = await Promise.race([
+      pool.query(`SELECT v FROM asadmd_sync_meta WHERE k = 'synced_at'`),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 12_000)),
+    ])
+    return Number(r.rows[0]?.v) || 0
+  } catch (e) {
+    return /does not exist/i.test(String(e?.message)) ? 0 : -1
+  }
+}
+
+async function restoreFromTelegramIfBetter() {
+  if (!TG_BACKUP_ON) return
+  const diskHasData = ['auth.json', 'messages.json'].some((f) => fs.existsSync(path.join(DATA_DIR, f)))
+  if (diskHasData) return // a plain restart: the server disk is the newest copy
+  const found = await tgLatestManifest()
+  if (!found) { console.log('[boot] no Telegram backup found (yet)'); return }
+  const neonTs = await neonSyncedAt()
+  if (neonTs >= found.ts - 60_000) { console.log(`[boot] Neon copy is as new as Telegram's — restoring from Neon`); return }
+  try {
+    const r = await tgRestore(found)
+    bootInfo.telegram = { ts: r.ts, files: r.files, neon: neonTs < 0 ? 'unreachable' : 'older' }
+    console.log(`[boot] restored from the Telegram backup of ${new Date(r.ts).toISOString()} (Neon was ${neonTs < 0 ? 'unreachable' : 'older'})`)
+  } catch (e) {
+    console.log(`[boot] Telegram restore failed (${String(e?.message || e).slice(0, 160)}) — trying Neon`)
+  }
+}
 
 let bootPromise = null
 export function bootRestore() {
   if (!bootPromise) {
     bootPromise = (async () => {
+      await restoreFromTelegramIfBetter().catch((e) => console.log(`[boot] telegram check failed: ${e?.message || e}`))
       const [auth, messages, kv] = await Promise.all([restoreAuth(), restoreMessages(), restoreKv()])
       Object.assign(bootInfo, { auth, messages, kv })
       return bootInfo
@@ -34,6 +73,7 @@ export function flushEverything(reason = 'sync') {
   if (flushing) return flushing
   flushing = (async () => {
     persistAuthNow(); persistMessagesNow(); persistKvNow() // disk first: always safe
+    const tgPromise = tgBackupNow(reason) // Telegram copy runs at the same time, independent of Neon
     const res = {}
     for (const [name, fn] of [['auth', flushAuth], ['messages', flushMessages], ['settings', flushKv]]) {
       try {
@@ -44,7 +84,11 @@ export function flushEverything(reason = 'sync') {
         syncInfo.lastError = res[name].error
       }
     }
-    if (!Object.values(res).some((r) => r.error)) { syncInfo.failing = false; syncInfo.lastError = null }
+    if (!Object.values(res).some((r) => r.error)) {
+      syncInfo.failing = false; syncInfo.lastError = null
+      await neonStamp().catch(() => {})
+    }
+    res.telegram = await tgPromise
     console.log(`[sync] ${reason}: ${JSON.stringify(res)}`)
     return res
   })().finally(() => { flushing = null })
@@ -130,6 +174,7 @@ export async function pruneMedia() {
 }
 
 export function startSync() {
+  startTgBackupTimer()
   const hours = Number(process.env.ASADMD_DB_SYNC_HOURS ?? 6)
   if (Number.isFinite(hours) && hours > 0) {
     setInterval(() => flushEverything('safety sync').catch(() => {}), hours * 3_600_000).unref?.()
