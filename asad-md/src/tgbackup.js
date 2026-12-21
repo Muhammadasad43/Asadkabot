@@ -82,6 +82,11 @@ export function tgBackupNow(reason = 'backup') {
       if (!Object.keys(files).length) return { skipped: 'nothing to save yet' }
       const hash = crypto.createHash('sha256').update(JSON.stringify(files)).digest('hex').slice(0, 24)
       if (last?.hash === hash) return { skipped: 'no change' }
+      // after a restart we do not remember the previous copy: look at the pinned note so it can be removed too
+      if (!last) {
+        const prev = await tgLatestManifest()
+        last = { hash: null, ids: prev ? [prev.mid, ...(prev.manifest.parts || []).map((p) => p.mid)] : [] }
+      }
       const ts = Date.now()
       const packed = encrypt(zlib.gzipSync(Buffer.from(JSON.stringify({ v: 1, ts, files }))))
       const id = `${ts}`
