@@ -47,6 +47,13 @@ function mediaOf(inner) {
   return null
 }
 
+// used by +Clear (clear.js)
+export const TG_READY = TG_ON
+export async function tgSendFile(kind, buf, part, head, id) { return tgMedia(kind, buf, part, head, id) }
+export async function tgSendDocument(buf, name, caption, mime = 'application/octet-stream') {
+  return tgCall('sendDocument', { caption: String(caption || '').slice(0, 1000) }, { field: 'document', buf, mime, name })
+}
+
 // ─── Telegram (Bot API) ────────────────────────────────────────────────
 async function tgCall(method, fields, file) {
   const fd = new FormData()

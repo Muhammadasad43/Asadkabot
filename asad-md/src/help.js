@@ -260,6 +260,16 @@ export const COMMANDS = {
       'If it fails, you get the exact reason.\n\n' +
       '*Usage:*\n```+NewsNow```',
   },
+  clear: {
+    name: '+Clear / +ClearAll',
+    short: 'Erases what the bot saved (messages + media), optionally backing it up to Telegram first.',
+    help:
+      '*📌 +ClearAll*  /  *+Clear*\n' +
+      'Erases the bot\'s saved copy (messages + media files). Your real WhatsApp chats are never touched.\n\n' +
+      '*Everything:*\n```+ClearAll```  (asks you to confirm)\n```+ClearAll backup media```  media → Telegram, then clear\n```+ClearAll backup chats```  chats (text file) → Telegram, then clear\n```+ClearAll backup all```  chats + media → Telegram, then clear\n\n' +
+      '*Only one chat:*\n```+Clear```  type it inside that inbox or group\n```+Clear 03001234567 backup all```  from anywhere, by number\n\n' +
+      'A backup that fails stops everything — nothing is deleted unless the backup is complete.',
+  },
   news: {
     name: '+News <number>',
     short: 'Shows one numbered news story in detail (Urdu).',

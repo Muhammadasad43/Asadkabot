@@ -26,7 +26,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys'
 import {
   restoreDevices, devSaveMessage, devGetById, devMarkDeleted, devGetAll, devWipeMessages, devCounts,
-  devList, devGet, devUpsertPending, devPatch, devAuthGet, devAuthSet, devAuthDel, devAuthWipe,
+  devList, devGet, devRemoveMatching, devUpsertPending, devPatch, devAuthGet, devAuthSet, devAuthDel, devAuthWipe,
 } from './devstore.js'
 import { getLiveWaVersion } from './wa-version.js'
 import { normalizePhone, formatPkt, cmdSchedule, cmdScheduleList, cmdUnschedule, purgeSchedulesFor } from './schedule.js'
@@ -36,6 +36,7 @@ import { cmdChatGPT } from './chatgpt.js'
 import { recordRecent, findRecentById } from './recent.js'
 import { vaultForward } from './vault.js'
 import { cmdAutoReply, autoreplyObserve } from './autoreply.js'
+import { cmdClear } from './clear.js'
 import {
   cmdTakeGroupID, cmdConvo, cmdStopConvo, cmdConvoList,
   consumeConvoUpload, purgeConvosFor, CONVO_STRICT_RE,
@@ -332,7 +333,7 @@ const sessions = new Map() // phone -> session
 const deviceSeen = new Set() // handled own-message ids
 // Commands a linked device owner may type in ANY chat or group (exact spelling, "+" prefix).
 const DEVICE_ANYCHAT_RE =
-  /^\+(?:Help|ShowNow|YesVoice\d+|YesView\d+|YesPhoto\d+|YesVideo\d+|SetName|SaveAllGroupChats|SaveOnlyNeededChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList|Schedule|ScheduleList|Unschedule|ChatGPT|Autoreply|Autorepy)$/i
+  /^\+(?:Help|ShowNow|Clear|ClearAll|YesVoice\d+|YesView\d+|YesPhoto\d+|YesVideo\d+|SetName|SaveAllGroupChats|SaveOnlyNeededChats|StopGroupChats|DeleteAllChat|DeleteAllVoice|TakeGroupID|Convo|StopConvo|ConvoList|Schedule|ScheduleList|Unschedule|ChatGPT|Autoreply|Autorepy)$/i
 // These show or erase the owner's saved data. Safe mode (ASADMD_ALLOW_SHARE_IN_GROUPS=0), same
 // switch as the main number: outside their own chat the answer goes to their own chat instead.
 const DEVICE_PRIVATE_RE = /^\+(?:ShowNow|YesVoice\d+|YesView\d+|YesPhoto\d+|YesVideo\d+|DeleteAllChat|DeleteAllVoice)$/i
@@ -861,6 +862,7 @@ async function handleDeviceCommand(phone, sock, m, text) {
       '• `+SaveAllGroupChats` — save every message in your groups\n' +
       '• `+StopGroupChats` or `+SaveOnlyNeededChats` — only save messages that mention you (default)\n' +
       '• `+DeleteAllChat` / `+DeleteAllVoice confirm` — erase your saved data\n' +
+      '• `+ClearAll` / `+Clear` — erase saved chats + media (add `backup media|chats|all` to send a copy to Telegram first)\n' +
       '• `+TakeGroupID` — in your own chat: all groups + IDs; inside a group: its ID, name, members\n' +
       '• `+Convo <GroupID> "text" <delay>` (or `/image`, `/vn`, `/doc`) — repeat a message in a group\n' +
       '• `+ConvoList` / `+StopConvo <N|all>` — see / stop your convos\n' +
@@ -871,6 +873,15 @@ async function handleDeviceCommand(phone, sock, m, text) {
       '• `+Help` — this list\n\n' +
       'In your own chat only you see the replies. In any other chat or group, type the command (capital letters do not matter) and the reply appears right there — even in the Meta AI thread (the answer comes in your own chat). Channels are never saved.'
     )
+  }
+  if (cmd === '+clear' || cmd === '+clearall') {
+    const ownJid = jidNormalizedUser(sock.user?.id || '')
+    return cmdClear(sock, m, cmd, args, {
+      owner: phone, ownJid,
+      rows: () => deviceGetAll(phone),
+      removeWhere: async (fn) => devRemoveMatching(phone, fn),
+      wipeAll: async () => { const n = devGetAll(phone).length; devWipeMessages(phone); return n },
+    }, jid)
   }
   if (cmd === '+autoreply' || cmd === '+autorepy') return cmdAutoReply(sock, m, text, { owner: phone })
   if (cmd === '+chatgpt') return cmdChatGPT(sock, m, text, { owner: phone, savedRows: () => deviceGetAll(phone) })

@@ -336,6 +336,17 @@ export const store = {
     return n
   },
 
+  // removes every saved message for which test(row) is true (Neon follows at the next sync); returns how many
+  async removeMatching(test) {
+    let n = 0
+    for (const r of [...local.values()]) {
+      if (!test(r)) continue
+      local.delete(r.id); dirty.delete(r.id); evicted.add(r.id); n++
+    }
+    if (n) persistMessagesNow()
+    return n
+  },
+
   async getAll() {
     return localRows()
   },

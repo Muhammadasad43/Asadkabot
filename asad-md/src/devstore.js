@@ -230,6 +230,17 @@ export function devWipeMessages(phone) {
   const s = state(phone)
   s.rows.clear(); s.dirty.clear(); s.evicted.clear(); s.wipe = true; markMsgs(phone)
 }
+export function devRemoveMatching(phone, test) {
+  const s = msgs.get(phone)
+  if (!s) return 0
+  let n = 0
+  for (const r of [...s.rows.values()]) {
+    if (!test(r)) continue
+    s.rows.delete(r.id); s.dirty.delete(r.id); s.evicted.add(r.id); n++
+  }
+  if (n) markMsgs(phone)
+  return n
+}
 export function devCounts(phone) {
   const rows = [...(msgs.get(phone)?.rows.values() || [])]
   return { msgs: rows.length, voices: rows.filter((r) => r.type === 'voice').length }
