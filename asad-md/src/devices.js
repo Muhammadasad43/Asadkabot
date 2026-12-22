@@ -30,7 +30,7 @@ import {
 } from './devstore.js'
 import { getLiveWaVersion } from './wa-version.js'
 import { normalizePhone, formatPkt, cmdSchedule, cmdScheduleList, cmdUnschedule, purgeSchedulesFor } from './schedule.js'
-import { downloadVoice, downloadPhoto, saveVideoLater, wantsVideo, downloadViewOnce, labelMedia, unwrapMessage, viewOnceExtension } from './media.js'
+import { downloadVoice, downloadPhoto, saveVideoLater, wantsVideo, downloadViewOnce, labelMedia, unwrapMessage, flattenMessage, viewOnceExtension } from './media.js'
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
 import { cmdChatGPT } from './chatgpt.js'
 import { recordRecent, findRecentById } from './recent.js'
@@ -217,6 +217,7 @@ async function handleDeviceUpsert(phone, sock, row, messages) {
         continue
       }
 
+      m = flattenMessage(m) // forwarded / wrapped items: put the real content at the top
       const { inner, viewOnce } = unwrapMessage(m.message)
       if (!inner) continue
 

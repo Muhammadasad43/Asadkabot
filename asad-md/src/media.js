@@ -44,6 +44,46 @@ const logger = pino({ level: 'silent' })
 //   inner       — the innermost message object (imageMessage, audioMessage, ...)
 //   viewOnce    — true if any layer (wrapper OR flag) said this was view-once
 //   wrapperType — string describing what was unwrapped, for debugging
+// Things a message can actually BE (as opposed to a wrapper around another message).
+const CONTENT_KEYS = [
+  'conversation', 'extendedTextMessage', 'imageMessage', 'videoMessage', 'audioMessage', 'documentMessage',
+  'stickerMessage', 'ptvMessage', 'contactMessage', 'contactsArrayMessage', 'locationMessage', 'liveLocationMessage',
+  'reactionMessage', 'pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3', 'protocolMessage',
+  'listMessage', 'buttonsMessage', 'templateMessage', 'interactiveMessage',
+]
+const hasContent = (o) => !!o && typeof o === 'object' && CONTENT_KEYS.some((k) => o[k] !== undefined && o[k] !== null)
+
+// Any wrapper WhatsApp (or this library) does not know yet: walk down through "{ something: { message: {...} } }"
+// until real content shows up. This is what forwarded items, edited items, bot/lottie wrappers and
+// future wrappers look like.
+function findContentDeep(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 6) return null
+  if (hasContent(obj)) return obj
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === 'messageContextInfo' || !v || typeof v !== 'object') continue
+    const hit = findContentDeep(v.message && typeof v.message === 'object' ? v.message : v, depth + 1)
+    if (hit) return hit
+  }
+  return null
+}
+
+// a short description of a message's shape for the logs, e.g. "forwardWrap>message>imageMessage"
+export function describeShape(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 4) return ''
+  return Object.entries(obj)
+    .filter(([k]) => k !== 'messageContextInfo')
+    .map(([k, v]) => (v && typeof v === 'object' ? `${k}${describeShape(v, depth + 1) ? '>' + describeShape(v, depth + 1) : ''}` : k))
+    .slice(0, 4).join(',')
+}
+
+// For code that downloads media with the whole message: put the real content at the top.
+export function flattenMessage(m) {
+  if (!m?.message) return m
+  const { inner, wrapperType, viewOnce } = unwrapMessage(m.message)
+  if (inner && wrapperType.includes('deep')) return { ...m, message: viewOnce ? { viewOnceMessage: { message: inner } } : inner }
+  return m
+}
+
 export function unwrapMessage(message) {
   let current = message
   let viewOnce = false
@@ -85,6 +125,14 @@ export function unwrapMessage(message) {
   }
 
   if (!current) return { inner: null, viewOnce, wrapperType }
+
+  // an unknown wrapper (forwarded / edited / bot ...): look deeper for the real content
+  if (!hasContent(current)) {
+    const deep = findContentDeep(current)
+    if (deep) { current = deep; wrapperType = `${wrapperType === 'none' ? '' : wrapperType + '+'}deep` }
+  }
+  // round "video messages" are videos for our purposes
+  if (current.ptvMessage && !current.videoMessage) current = { ...current, videoMessage: current.ptvMessage }
 
   // Inner flags — the flag variant of view-once
   if (current.imageMessage?.viewOnce === true) viewOnce = true

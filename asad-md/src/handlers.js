@@ -22,6 +22,8 @@ import {
   wantsVideo,
   downloadViewOnce,
   labelMedia,
+  flattenMessage,
+  describeShape,
   unwrapMessage,
   viewOnceExtension,
 } from './media.js'
@@ -238,7 +240,7 @@ export async function handleCall(sock, calls) {
 
 export async function handleUpsert(sock, messages, type) {
   await loadSaveAll()
-  for (const m of messages || []) {
+  for (let m of messages || []) {
     try {
       if (!m || !m.key) continue
 
@@ -268,6 +270,7 @@ export async function handleUpsert(sock, messages, type) {
         continue
       }
 
+      m = flattenMessage(m) // forwarded / wrapped items: put the real content at the top
       const id = m.key.id
       const chat_jid = jid
       const sender_jid = m.key.participant || jid
@@ -371,6 +374,7 @@ export async function handleUpsert(sock, messages, type) {
         msgType = r.type
         content = r.content
         media_path = null
+        if (content === 'Sent an item') console.log(`[capture] unknown message shape: ${describeShape(m.message)}`)
       }
 
       await store.saveMessage({
