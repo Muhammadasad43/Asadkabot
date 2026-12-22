@@ -6,7 +6,7 @@
 // Env:  ASADMD_VAULT=0           switch the whole thing off (default on)
 //       ASADMD_VAULT_GROUPS=0    do not copy group media (default: copy the groups' items that are captured)
 //       ASADMD_VAULT_MAX_MB=40   skip single files bigger than this for WhatsApp (the free server has little memory)
-//       ASADMD_VAULT_WHATSAPP=0  do not copy to my WhatsApp chat (Telegram only)
+//       ASADMD_VAULT_WHATSAPP=1  also copy to my own WhatsApp chat (default: off when Telegram is set up)
 //   Telegram (optional, files up to 50 MB): TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (the private group's id)
 import pino from 'pino'
 import { jidNormalizedUser, downloadMediaMessage } from '@whiskeysockets/baileys'
@@ -16,10 +16,12 @@ const logger = pino({ level: 'silent' })
 const ON = String(process.env.ASADMD_VAULT ?? '1') !== '0'
 const GROUPS = String(process.env.ASADMD_VAULT_GROUPS ?? '1') !== '0'
 const MAX_BYTES = (Number(process.env.ASADMD_VAULT_MAX_MB) || 40) * 1048576
-const WA_ON = String(process.env.ASADMD_VAULT_WHATSAPP ?? '1') !== '0'
 const TG_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim()
 const TG_CHAT = (process.env.TELEGRAM_CHAT_ID || '').trim()
 const TG_ON = !!(TG_TOKEN && TG_CHAT)
+// Telegram is the main vault: with Telegram set up, nothing is posted into my own WhatsApp chat any more
+// (set ASADMD_VAULT_WHATSAPP=1 to get the WhatsApp copy back). Without Telegram the WhatsApp copy stays on.
+const WA_ON = String(process.env.ASADMD_VAULT_WHATSAPP ?? (TG_ON ? '0' : '1')) !== '0'
 const TG_MAX = 49 * 1048576
 const GAP_MS = 1200 // small pause between sends, WhatsApp does not like bursts
 
