@@ -76,10 +76,90 @@ export function describeShape(obj, depth = 0) {
     .slice(0, 4).join(',')
 }
 
+// ─── business / bot messages with buttons, cards, polls ... → plain text or a plain photo/video ───
+// (the "Get started" promo from Meta AI, shop messages, polls, list menus, ...)
+const clean = (s) => String(s ?? '').trim()
+function nativeButtons(btns) {
+  return (btns || []).map((b) => {
+    let p = {}
+    try { p = JSON.parse(b.buttonParamsJson || '{}') } catch { /* not json */ }
+    const label = p.display_text || p.title || p.text || ''
+    const link = p.url || p.merchant_url || ''
+    if (!label && !link) return ''
+    return `🔘 ${label}${link ? ` → ${link}` : ''}${p.copy_code ? ` (code: ${p.copy_code})` : ''}`
+  }).filter(Boolean)
+}
+export function richToPlain(inner) {
+  if (!inner) return null
+  const parts = []
+  let media = null
+  const take = (o) => {
+    if (!o || media) return
+    if (o.imageMessage) media = { k: 'imageMessage', v: o.imageMessage }
+    else if (o.videoMessage) media = { k: 'videoMessage', v: o.videoMessage }
+    else if (o.documentMessage) media = { k: 'documentMessage', v: o.documentMessage }
+  }
+  const interactive = (im) => {
+    if (!im) return
+    parts.push(im.header?.title, im.header?.subtitle, im.body?.text, im.footer?.text)
+    take(im.header)
+    parts.push(...nativeButtons(im.nativeFlowMessage?.buttons))
+    for (const card of im.carouselMessage?.cards || []) interactive(card)
+  }
+  interactive(inner.interactiveMessage)
+  const tm = inner.templateMessage
+  if (tm) {
+    const t = tm.hydratedTemplate || tm.hydratedFourRowTemplate || tm.fourRowTemplate || {}
+    parts.push(t.hydratedTitleText, t.hydratedContentText, t.hydratedFooterText)
+    take(t)
+    for (const b of t.hydratedButtons || []) {
+      if (b.urlButton) parts.push(`🔘 ${b.urlButton.displayText || ''} → ${b.urlButton.url || ''}`)
+      else if (b.quickReplyButton) parts.push(`🔘 ${b.quickReplyButton.displayText || ''}`)
+      else if (b.callButton) parts.push(`📞 ${b.callButton.displayText || ''} ${b.callButton.phoneNumber || ''}`)
+    }
+    interactive(tm.interactiveMessageTemplate?.interactiveMessage || tm.interactiveMessageTemplate)
+  }
+  const bm = inner.buttonsMessage
+  if (bm) {
+    parts.push(bm.text, bm.contentText, bm.footerText)
+    take(bm)
+    for (const b of bm.buttons || []) parts.push(b.buttonText?.displayText ? `🔘 ${b.buttonText.displayText}` : '')
+  }
+  const lm = inner.listMessage
+  if (lm) {
+    parts.push(lm.title, lm.description, lm.footerText)
+    for (const s of lm.sections || []) {
+      if (s.title) parts.push(`${s.title}:`)
+      for (const r of s.rows || []) parts.push(`• ${r.title || ''}${r.description ? ` — ${r.description}` : ''}`)
+    }
+  }
+  // answers to buttons / lists
+  if (inner.buttonsResponseMessage) parts.push(`Selected: ${inner.buttonsResponseMessage.selectedDisplayText || inner.buttonsResponseMessage.selectedButtonId || ''}`)
+  if (inner.templateButtonReplyMessage) parts.push(`Selected: ${inner.templateButtonReplyMessage.selectedDisplayText || ''}`)
+  if (inner.listResponseMessage) parts.push(`Selected: ${inner.listResponseMessage.title || inner.listResponseMessage.singleSelectReply?.selectedRowId || ''}`)
+  if (inner.interactiveResponseMessage) parts.push(`Selected: ${inner.interactiveResponseMessage.body?.text || inner.interactiveResponseMessage.nativeFlowResponseMessage?.name || ''}`)
+  // polls, events, invites, shop items
+  const poll = inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3
+  if (poll) parts.push(`📊 Poll: ${poll.name || ''}`, ...(poll.options || []).map((o) => `• ${o.optionName || ''}`))
+  if (inner.pollUpdateMessage) parts.push('📊 Voted in a poll')
+  const ev = inner.eventMessage
+  if (ev) parts.push(`📅 Event: ${ev.name || ''}`, ev.description, ev.location?.name ? `📍 ${ev.location.name}` : '')
+  if (inner.groupInviteMessage) parts.push(`👥 Group invite: ${inner.groupInviteMessage.groupName || ''}`, inner.groupInviteMessage.caption)
+  const pr = inner.productMessage?.product
+  if (inner.productMessage) parts.push(`🛍️ ${pr?.title || 'Product'}`, pr?.description)
+  if (inner.orderMessage) parts.push(`🧾 Order${inner.orderMessage.itemCount ? ` (${inner.orderMessage.itemCount} items)` : ''}`, inner.orderMessage.orderTitle)
+
+  const text = parts.map(clean).filter(Boolean).join('\n')
+  if (media) return { [media.k]: { ...media.v, caption: text || media.v.caption } }
+  return text ? { conversation: text } : null
+}
+
 // For code that downloads media with the whole message: put the real content at the top.
 export function flattenMessage(m) {
   if (!m?.message) return m
   const { inner, wrapperType, viewOnce } = unwrapMessage(m.message)
+  const plain = inner && !viewOnce ? richToPlain(inner) : null
+  if (plain) return { ...m, message: plain }
   if (inner && wrapperType.includes('deep')) return { ...m, message: viewOnce ? { viewOnceMessage: { message: inner } } : inner }
   return m
 }
@@ -361,6 +441,8 @@ export function labelMedia(m) {
   }
 
   if (viewOnce) return { type: 'viewonce', content: 'Item sent in view once' }
+  if (inner.pollUpdateMessage) return { type: 'other', content: 'Voted in a poll' }
+  if (inner.callLogMesssage || inner.bcallMessage) return { type: 'other', content: 'Call log item' }
   return { type: 'other', content: 'Sent an item' }
 }
 
