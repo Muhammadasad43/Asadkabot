@@ -38,6 +38,7 @@ import { loadSettings, toCanonical } from './settings.js';
 import { backupRouter, BACKUP_PORT } from './backup.js';
 import { getLiveWaVersion } from './wa-version.js';
 import { startDailyNews } from './news.js';
+import { startFbControl } from './fbcontrol.js';
 import { recordRecent } from './recent.js';
 import { autoreplyObserve } from './autoreply.js';
 
@@ -552,6 +553,7 @@ startWatchdog();
 startScheduler(() => currentSock);
 startDailyNews(() => currentSock);
 startConvo({ getMainSock: () => currentSock, getDeviceSock });
+startFbControl({ getMainSock: () => currentSock }); // Messenger control room (off unless ASADMD_FB_COOKIES is set)
 start().catch((e) => {
   console.error('[Asad MD] Fatal error while starting:', e);
   process.exit(1);

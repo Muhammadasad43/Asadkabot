@@ -7,7 +7,8 @@
 //   reply to a message with +ChatGPT [question]  answers about that message (text or photo)
 //   send / reply to a photo with +ChatGPT [question]  reads the photo (OCR + understanding)
 //
-// Uses the models served by Pollinations (same API keys as the Flask app).
+// AI: Gemini first when GEMINI_API_KEY is set (GEMINI_MODEL, default gemini-2.5-flash), otherwise / on any failure
+// the models served by Pollinations (same API keys as the Flask app).
 
 import pino from 'pino'
 import { downloadMediaMessage, normalizeMessageContent } from '@whiskeysockets/baileys'
@@ -40,7 +41,38 @@ function loadKeys() {
 }
 
 // ─── text / vision model ───────────────────────────────────────────────
+// Gemini (Google) is tried first when GEMINI_API_KEY is set. Text-only conversations only: anything with an
+// image (or any Gemini error / rate limit) falls through to Pollinations below.
+async function callGemini(messages, timeout) {
+  const key = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim()
+  if (!key) return null
+  if (messages.some((m) => Array.isArray(m.content) && m.content.some((p) => p?.type && p.type !== 'text'))) return null
+  const textOf = (c) => (Array.isArray(c) ? c.map((p) => p?.text || '').join('\n') : String(c ?? ''))
+  const system = messages.filter((m) => m.role === 'system').map((m) => textOf(m.content)).join('\n\n')
+  const contents = messages.filter((m) => m.role !== 'system').map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: textOf(m.content) }] }))
+  if (!contents.length) return null
+  const model = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim()
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}), contents }),
+      signal: AbortSignal.timeout(Math.min(timeout, 60_000)),
+    })
+    if (!res.ok) return null
+    const data = await res.json()
+    const text = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim()
+    return text || null
+  } catch {
+    return null
+  }
+}
+
 export async function callModel(messages, { timeout = 90_000, model: modelOverride } = {}) {
+  if (!modelOverride) {
+    const g = await callGemini(messages, timeout)
+    if (g) return g
+  }
   const model = modelOverride || process.env.ASADMD_CHATGPT_MODEL || 'openai'
   const attempts = [...loadKeys(), null] // null = try without a key as a last resort
   let lastErr = 'no response'

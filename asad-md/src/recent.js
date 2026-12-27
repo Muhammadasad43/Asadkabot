@@ -85,3 +85,19 @@ export function getRecent(owner, keys) {
   for (const k of keys) for (const e of chats.get(k) || []) out.set(e.id || `${e.ts}:${e.text}`, e)
   return [...out.values()].sort((a, b) => a.ts - b.ts)
 }
+
+// the chats seen since the last restart, newest first (for the Messenger control room: +Chats / +Read)
+export function listChats(owner) {
+  const chats = buffers.get(owner)
+  if (!chats) return []
+  const seen = new Set()
+  const out = []
+  for (const [key, list] of chats) {
+    if (seen.has(list) || !list.length) continue
+    seen.add(list)
+    const last = list[list.length - 1]
+    const incoming = [...list].reverse().find((e) => !e.fromMe)
+    out.push({ key, keys: [...chats].filter(([, l]) => l === list).map(([k]) => k), name: incoming?.from || key, ts: last.ts, last: last.text, fromMe: last.fromMe, count: list.length, group: /^\d{15,}$/.test(key) && key.startsWith('1203') })
+  }
+  return out.sort((a, b) => b.ts - a.ts)
+}

@@ -136,7 +136,7 @@ export async function getDeviceRow(phone) {
   await restoreDevices()
   return devGet(phone)
 }
-async function listDeviceRows() {
+export async function listDeviceRows() {
   await restoreDevices()
   return devList()
 }
@@ -845,7 +845,7 @@ async function cmdDeviceYesMedia(sock, m, phone, cmdRaw, kind) {
   await sock.sendMessage(jid, kind === 'photo' ? { image: data, caption } : { video: data, caption }, { quoted: m })
 }
 
-async function handleDeviceCommand(phone, sock, m, text) {
+export async function handleDeviceCommand(phone, sock, m, text) {
   const jid = m.key.remoteJid
   const tokens = text.trim().split(/\s+/)
   const cmd = tokens[0].toLowerCase()
