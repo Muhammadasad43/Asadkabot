@@ -87,6 +87,39 @@ function loadFca() {
   throw new Error('no Messenger library could be loaded — ' + problems.join(' | '))
 }
 
+
+// ─── every status line goes to the server log AND (so problems can be seen without Render) to your WhatsApp ───
+// Set ASADMD_FB_WA_LOGS=0 to stop the WhatsApp copies once everything works.
+const waQueue = []
+let waTimer = null
+let waTries = 0
+function flog(msg) {
+  console.log(`[messenger] ${msg}`)
+  if (String(process.env.ASADMD_FB_WA_LOGS ?? '1') === '0') return
+  waQueue.push(`${new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Karachi' })} ${String(msg).slice(0, 700)}`)
+  while (waQueue.length > 40) waQueue.shift()
+  scheduleWa(3000)
+}
+function scheduleWa(ms) {
+  if (waTimer || !waQueue.length) return
+  waTimer = setTimeout(async () => {
+    waTimer = null
+    try {
+      const sock = lastGetMain?.()
+      if (!sock?.user) throw new Error('WhatsApp not connected yet')
+      const lines = waQueue.splice(0, waQueue.length)
+      try {
+        await sock.sendMessage(jidNormalizedUser(sock.user.id), { text: `📡 *Messenger control room*\n\n${lines.join('\n\n')}` })
+        waTries = 0
+      } catch (e) { waQueue.unshift(...lines); throw e }
+    } catch (e) {
+      if (++waTries > 120) { waQueue.length = 0; waTries = 0; return } // ~20 min without WhatsApp: give up on these lines
+      scheduleWa(10_000)
+    }
+  }, ms)
+  waTimer.unref?.()
+}
+
 // ─── talking to Messenger ────────────────────────────────────────────
 let api = null
 const sentIds = new Set()
@@ -96,11 +129,11 @@ function fbSend(msg, threadID, replyTo) {
   return new Promise((resolve) => {
     try {
       api.sendMessage(msg, threadID, (err, info) => {
-        if (err) { console.log(`[messenger] send failed: ${err?.error || err?.message || err}`); return resolve(null) }
+        if (err) { flog(`send failed: ${err?.error || err?.message || err}`); return resolve(null) }
         if (info?.messageID) { sentIds.add(info.messageID); if (sentIds.size > 300) sentIds.delete(sentIds.values().next().value) }
         resolve(info)
       }, replyTo)
-    } catch (e) { console.log(`[messenger] send failed: ${e?.message || e}`); resolve(null) }
+    } catch (e) { flog(`send failed: ${e?.message || e}`); resolve(null) }
   })
 }
 
@@ -148,7 +181,7 @@ function bridgeSock(real, ownJid, threadID, replyTo) {
         }
       }
       if (typeof content.text === 'string') await say(threadID, content.text, replyTo)
-    } catch (e) { console.log(`[messenger] could not deliver a reply: ${e?.message || e}`) }
+    } catch (e) { flog(`could not deliver a reply: ${e?.message || e}`) }
     return { key: { id: 'fb' } }
   }
   return new Proxy(real, {
@@ -423,10 +456,10 @@ async function acquireLease(isStopped) {
     if (isStopped()) return false
     try {
       if (await leaseTry()) { haveLease = true; break }
-      if (!told) { console.log('[messenger] another copy of the bot is still running — waiting for it to leave (only one may use the Facebook login)'); told = true }
+      if (!told) { flog('another copy of the bot is still running — waiting for it to leave (only one may use the Facebook login)'); told = true }
       await sleep(10_000)
     } catch (e) {
-      console.log(`[messenger] could not check the one-copy lock (${String(e?.message || e).slice(0, 100)}) — continuing without it`)
+      flog(`could not check the one-copy lock (${String(e?.message || e).slice(0, 100)}) — continuing without it`)
       return true
     }
   }
@@ -435,7 +468,7 @@ async function acquireLease(isStopped) {
     try {
       if (!(await leaseTry())) {
         haveLease = false
-        console.log('[messenger] another copy took over — this copy stops using Facebook')
+        flog('another copy took over — this copy stops using Facebook')
         stopConnection()
         acquireLease(isStopped).then((ok) => { if (ok && !isStopped()) connect(lastGetMain, 0, false).catch(() => {}) }).catch(() => {})
       }
@@ -475,10 +508,10 @@ async function shutdownMessenger(wipe) {
     try {
       await plainSet('fb_disabled', envHash(), 'fb-disconnect')
       await stateClear(['fb_appstate'], 'fb-disconnect')
-    } catch (e) { console.log(`[messenger] could not clear the saved login: ${e?.message || e}`) }
+    } catch (e) { flog(`could not clear the saved login: ${e?.message || e}`) }
   }
   await releaseLease()
-  console.log(`[messenger] control room ${wipe ? 'disconnected (+BotDisconnect), saved login deleted' : 'stopped'}`)
+  flog(`control room ${wipe ? 'disconnected (+BotDisconnect), saved login deleted' : 'stopped'}`)
 }
 
 export function startFbControl({ getMainSock }) {
@@ -486,17 +519,17 @@ export function startFbControl({ getMainSock }) {
   started = true
   lastGetMain = getMainSock
   const len = rawEnv().length
-  console.log(`[messenger] ASADMD_FB_COOKIES: ${len} characters${len ? '' : ' — Messenger control room is OFF (variable missing or empty)'}`)
+  flog(`ASADMD_FB_COOKIES: ${len} characters${len ? '' : ' — Messenger control room is OFF (variable missing or empty)'}`)
   if (!len) return
   for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { stopped = true; stopConnection(); releaseLease() })
-  boot(getMainSock).catch((e) => console.log(`[messenger] could not start: ${e?.message || e}`))
+  boot(getMainSock).catch((e) => flog(`could not start: ${e?.message || e}`))
 }
 
 async function boot(getMainSock) {
   try { await bootRestore() } catch { /* the rest of the bot reports it */ }
   const off = await plainGet('fb_disabled')
   if (off && off === envHash()) {
-    console.log('[messenger] switched off by +BotDisconnect — it stays off until ASADMD_FB_COOKIES is replaced with fresh cookies')
+    flog('switched off by +BotDisconnect — it stays off until ASADMD_FB_COOKIES is replaced with fresh cookies')
     return
   }
   if (!(await acquireLease(() => stopped))) return
@@ -514,13 +547,13 @@ async function announceOnline() {
     if (THREADS.size) groups = groups.filter((id) => THREADS.has(id))
     for (const id of THREADS) if (!groups.includes(id)) groups.push(id)
     groups = groups.slice(0, 60)
-    console.log(`[messenger] announcing "connected" in ${groups.length} group(s)`)
+    flog(`announcing "connected" in ${groups.length} group(s)`)
     for (const id of groups) {
       if (stopped || !api) return
       await say(id, applyPrefix(`✅ Asad MD connected successfully.\nSend +Help to see the commands.`))
       await sleep(2000 + Math.random() * 2000)
     }
-  } catch (e) { console.log(`[messenger] could not announce: ${e?.message || e}`) }
+  } catch (e) { flog(`could not announce: ${e?.message || e}`) }
 }
 
 async function saveState() {
@@ -528,7 +561,7 @@ async function saveState() {
     const st = api?.getAppState?.()
     if (!Array.isArray(st) || !st.some((c) => c.key === 'c_user') || !st.some((c) => c.key === 'xs')) return
     await secretSet('fb_appstate', { envHash: envHash(), at: Date.now(), state: st }, 'fb-login')
-  } catch (e) { console.log(`[messenger] could not save the login state: ${e?.message || e}`) }
+  } catch (e) { flog(`could not save the login state: ${e?.message || e}`) }
 }
 
 async function connect(getMainSock, attempt, forceEnv) {
@@ -541,30 +574,30 @@ async function connect(getMainSock, attempt, forceEnv) {
     if (saved?.envHash === envHash() && Array.isArray(saved.state) && saved.state.some((c) => c.key === 'xs')) { appState = saved.state; source = 'saved' }
   }
   if (!appState) {
-    try { appState = loadCookies() } catch (e) { console.log(`[messenger] ASADMD_FB_COOKIES is not usable: ${e?.message || e}`); return }
+    try { appState = loadCookies() } catch (e) { flog(`ASADMD_FB_COOKIES is not usable: ${e?.message || e}`); return }
   }
   let fca
-  try { fca = loadFca() } catch (e) { console.log(`[messenger] ${e?.message || e}\n[messenger] fix: add "@dongdev/fca-unofficial" to package.json dependencies (or set ASADMD_FCA_PACKAGE) and redeploy with a cleared build cache`); return }
+  try { fca = loadFca() } catch (e) { flog(`${e?.message || e}\n[messenger] fix: add "@dongdev/fca-unofficial" to package.json dependencies (or set ASADMD_FCA_PACKAGE) and redeploy with a cleared build cache`); return }
 
   const retry = (why, nextForceEnv = false) => {
     if (stopped) return
     const wait = Math.min(60_000 * 2 ** attempt, 30 * 60_000)
-    if (attempt >= 6) { console.log(`[messenger] giving up (${why}). Probably the cookies expired: put fresh ones in ASADMD_FB_COOKIES.`); return }
-    console.log(`[messenger] ${why} — retrying in ${Math.round(wait / 60000)} min`)
+    if (attempt >= 6) { flog(`giving up (${why}). Probably the cookies expired: put fresh ones in ASADMD_FB_COOKIES.`); return }
+    flog(`${why} — retrying in ${Math.round(wait / 60000)} min`)
     clearTimeout(retryTimer)
     retryTimer = setTimeout(() => connect(getMainSock, attempt + 1, nextForceEnv).catch(() => {}), nextForceEnv ? 5000 : wait)
     retryTimer.unref?.()
   }
 
-  console.log(`[messenger] logging in with the ${source === 'saved' ? 'saved login' : 'cookies from ASADMD_FB_COOKIES'} (${fca.name})…`)
+  flog(`logging in with the ${source === 'saved' ? 'saved login' : 'cookies from ASADMD_FB_COOKIES'} (${fca.name})…`)
   fca.login({ appState }, { logLevel: 'silent', forceLogin: true, selfListen: true, listenEvents: true, autoMarkRead: false, online: false }, (err, a) => {
     if (stopped) return
-    if (err || !a) { retry(`login failed (${err?.error || err?.message || 'no answer'})`, source === 'saved'); return }
+    if (err || !a) { retry(`login failed (${(err && (err.error || err.message || JSON.stringify(err))) ? String(err.error || err.message || JSON.stringify(err)).slice(0, 300) : 'no answer'})`, source === 'saved'); return }
     api = a
     attempt = 0
     try { api.setOptions({ listenEvents: true, selfListen: true, logLevel: 'silent', online: false }) } catch { /* older forks */ }
     const me = api.getCurrentUserID?.()
-    console.log(`[messenger] ✅ control room online as ${me} (${fca.name})${ADMINS.size ? ` — ${ADMINS.size} admin(s)` : ' — OPEN to everyone in the chats (set ASADMD_FB_ADMINS to restrict)'}`)
+    flog(`✅ control room online as ${me} (${fca.name})${ADMINS.size ? ` — ${ADMINS.size} admin(s)` : ' — OPEN to everyone in the chats (set ASADMD_FB_ADMINS to restrict)'}`)
     saveState()
     announceOnline()
     clearInterval(saveTimer)
@@ -578,7 +611,7 @@ async function connect(getMainSock, attempt, forceEnv) {
           return retry(`connection lost (${e?.error || e?.message || e})`)
         }
         if (!ev || (ev.type !== 'message' && ev.type !== 'message_reply')) return
-        onMessage(getMainSock, ev).catch((x) => console.log(`[messenger] command error: ${x?.message || x}`))
+        onMessage(getMainSock, ev).catch((x) => flog(`command error: ${x?.message || x}`))
       })
     } catch (x) { retry(`could not listen (${x?.message || x})`) }
   })
