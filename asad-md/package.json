@@ -1,7 +1,7 @@
 {
   "name": "asad-md",
   "version": "1.0.0",
-  "description": "Asad MD — local-first WhatsApp archiver. Records inbox text + voice notes, flags deleted-for-everyone messages, notes view-once events. Self-chat commands for retrieval. Postgres auth + storage for cloud deploys.",
+  "description": "Asad MD \u2014 local-first WhatsApp archiver. Records inbox text + voice notes, flags deleted-for-everyone messages, notes view-once events. Self-chat commands for retrieval. Postgres auth + storage for cloud deploys.",
   "type": "module",
   "main": "src/index.js",
   "scripts": {
@@ -14,13 +14,11 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
+    "@dongdev/fca-unofficial": "latest",
     "@whiskeysockets/baileys": "7.0.0-rc14",
     "express": "^4.19.2",
     "pg": "^8.13.1",
     "pino": "^10.3.1"
-  },
-  "optionalDependencies": {
-    "fca-unofficial": "*"
   },
   "keywords": [
     "whatsapp",

@@ -18,16 +18,23 @@
 //   +Chats [N]                    latest chats (since the bot started)            (add +Dev 1 … for a device)
 //   +Read <number|name> [N]       last N messages of a chat
 //   +Send <number> <text>         send a WhatsApp message
+//   +TakeGroupID                  this chat's thread id, name, members (+ids) and admins — to fill the two variables above
+//   +ChangePrefix <symbols>       change the bot's command prefix (1-3 symbols, no letters/spaces/quotes); saved to Postgres + Telegram
+//   +BotDisconnect                switch ONLY this Messenger part off (asks first); WhatsApp/Gmail keep running
 //   +Mail / +MailRead N / +MailSummary [query] / +MailSend to | subject | text   (needs the Gmail variables)
 
 import fs from 'node:fs'
+import crypto from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { jidNormalizedUser } from '@whiskeysockets/baileys'
 import { handleCommand } from './commands.js'
 import { handleDeviceCommand, getDeviceSock, listDeviceRows } from './devices.js'
-import { toCanonical } from './settings.js'
+import { toCanonical, applyPrefix, getPrefix, setPrefix, validatePrefix } from './settings.js'
+import { bootRestore } from './sync.js'
+import { pool } from './store.js'
+import { secretGet, secretSet, plainGet, plainSet, stateClear } from './fbstate.js'
 import { normalizePhone, formatPkt } from './schedule.js'
 import { listChats, getRecent } from './recent.js'
 import { callModel } from './chatgpt.js'
@@ -38,27 +45,46 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const csv = (v) => String(v || '').split(/[,\s]+/).map((x) => x.trim()).filter(Boolean)
 const userPart = (j) => String(j || '').split('@')[0].split(':')[0]
 
-function loadCookies() {
-  let raw = (process.env.ASADMD_FB_COOKIES || '').trim()
-  if (!raw) return null
-  if (!raw.startsWith('[') && !raw.startsWith('{')) { try { raw = Buffer.from(raw, 'base64').toString('utf8') } catch { /* not base64 */ } }
-  const data = JSON.parse(raw)
-  const list = Array.isArray(data) ? data : data.cookies || data.appState
-  if (!Array.isArray(list) || !list.some((c) => (c.key || c.name) === 'c_user')) throw new Error('no c_user cookie found in ASADMD_FB_COOKIES')
+const rawEnv = () => (process.env.ASADMD_FB_COOKIES || '').trim()
+const envHash = () => crypto.createHash('sha256').update(rawEnv()).digest('hex').slice(0, 24)
+
+function normalizeCookies(list) {
   // the library wants { key, value, domain, path, … }
   return list.map((c) => ({ key: c.key || c.name, value: c.value, domain: c.domain || 'facebook.com', path: c.path || '/', hostOnly: !!c.hostOnly, creation: c.creation || new Date().toISOString(), lastAccessed: c.lastAccessed || new Date().toISOString() }))
 }
 
-async function loadFca() {
+function checkCookies(list) {
+  const has = (n) => list.some((c) => (c.key || c.name) === n && c.value)
+  if (!has('c_user')) throw new Error('the c_user cookie is missing')
+  if (!has('xs')) throw new Error('the xs cookie is missing (without it Facebook never logs in — copy the full fbstate again)')
+  return list
+}
+
+function loadCookies() {
+  let raw = rawEnv()
+  if (!raw) return null
+  if (!raw.startsWith('[') && !raw.startsWith('{')) { try { raw = Buffer.from(raw, 'base64').toString('utf8') } catch { /* not base64 */ } }
+  const data = JSON.parse(raw)
+  const list = Array.isArray(data) ? data : data.cookies || data.appState
+  if (!Array.isArray(list)) throw new Error('not a cookie list (expected [{"key":"c_user","value":"…"}, …])')
+  return normalizeCookies(checkCookies(list))
+}
+
+// the library is loaded with require() (like the working project does) and every failure is printed
+let fcaCache = null
+function loadFca() {
+  if (fcaCache) return fcaCache
   const names = [process.env.ASADMD_FCA_PACKAGE, '@dongdev/fca-unofficial', 'fca-unofficial', 'ws3-fca'].filter(Boolean)
+  const problems = []
   for (const n of names) {
     try {
-      const mod = await import(n)
-      const login = mod.default?.login || mod.login || mod.default
-      if (typeof login === 'function') return { login, name: n }
-    } catch { /* try the next one */ }
+      const mod = require(n)
+      const login = typeof mod === 'function' ? mod : mod.login || mod.default?.login || (typeof mod.default === 'function' ? mod.default : null)
+      if (typeof login === 'function') { fcaCache = { login, name: n }; return fcaCache }
+      problems.push(`${n}: loaded but has no login function`)
+    } catch (e) { problems.push(`${n}: ${String(e?.message || e).split('\n')[0]}`) }
   }
-  return null
+  throw new Error('no Messenger library could be loaded — ' + problems.join(' | '))
 }
 
 // ─── talking to Messenger ────────────────────────────────────────────
@@ -234,6 +260,7 @@ const HELP =
   '• `+Chats [N]` — latest chats · `+Read <number|name> [N]` — read a chat\n' +
   '• `+Send <number> <text>` — send a WhatsApp message\n' +
   '• `+Mail [search]` · `+MailRead <No>` · `+MailSummary [search]` · `+MailSend to | subject | text`\n' +
+  '• `+TakeGroupID` — this chat\'s ID, members and admins · `+ChangePrefix <symbols>` · `+BotDisconnect` — switch Messenger off\n' +
   '• `+Help <command>` — help of a normal bot command\n\n' +
   'Add `+Dev 1` in front of `+Chats`, `+Read`, `+Send` to use a linked device.'
 
@@ -261,6 +288,7 @@ async function resolveTarget(getMainSock, token) {
 }
 
 async function onMessage(getMainSock, ev) {
+  if (stopped || !api) return
   const body = String(ev.body || '').trim()
   if (!body || sentIds.has(ev.messageID) || seen.has(ev.messageID)) return
   if (THREADS.size && !THREADS.has(String(ev.threadID))) return
@@ -276,7 +304,7 @@ async function onMessage(getMainSock, ev) {
   stamps.push(now)
 
   const threadID = String(ev.threadID)
-  const reply = (t) => say(threadID, t, ev.messageID)
+  const reply = (t) => say(threadID, applyPrefix(String(t ?? '')), ev.messageID)
   try { api.markAsRead?.(threadID, true, () => {}) } catch { /* ignore */ }
   await sleep(400 + Math.random() * 900) // look a little less like a machine
 
@@ -294,6 +322,9 @@ async function onMessage(getMainSock, ev) {
   const rawArgs = text.replace(/^\S+\s*/, '')
 
   if (cmd === 'help' && !args.length) return reply(HELP)
+  if (cmd === 'takegroupid' && devToken === undefined) return cmdTakeGroupID(ev, reply)
+  if (cmd === 'changeprefix' && devToken === undefined) return cmdChangePrefix(rawArgs, reply)
+  if (cmd === 'botdisconnect' && devToken === undefined) return cmdBotDisconnect(ev, args, reply)
 
   const target = await resolveTarget(getMainSock, devToken)
   if (typeof target === 'string') return reply(`⚠️ ${target}`)
@@ -314,37 +345,215 @@ async function onMessage(getMainSock, ev) {
   else await handleCommand(proxy, m, text, { self: true })
 }
 
-// ─── start ───────────────────────────────────────────────────────────
-export function startFbControl({ getMainSock }) {
-  if (!(process.env.ASADMD_FB_COOKIES || '').trim()) return // feature off: no log noise
-  connect(getMainSock, 0).catch((e) => console.log(`[messenger] could not start: ${e?.message || e}`))
+// ─── group info / prefix / disconnect ───────────────────────────────
+const cb = (fn, ...a) => new Promise((res) => { try { fn(...a, (err, d) => res(err ? null : d)) } catch { res(null) } })
+
+async function cmdTakeGroupID(ev, reply) {
+  const threadID = String(ev.threadID)
+  const info = api?.getThreadInfo ? await cb(api.getThreadInfo.bind(api), threadID) : null
+  const ids = (info?.participantIDs || []).map(String)
+  const names = new Map()
+  for (const u of info?.userInfo || []) if (u?.id) names.set(String(u.id), u.name || u.fullName || '')
+  const missing = ids.filter((x) => !names.get(x))
+  if (missing.length && api?.getUserInfo) {
+    const ui = await cb(api.getUserInfo.bind(api), missing)
+    for (const [id, u] of Object.entries(ui || {})) names.set(String(id), u?.name || u?.fullName || '')
+  }
+  const admins = (info?.adminIDs || []).map((a) => String(typeof a === 'object' ? a.id : a))
+  const nm = (id) => names.get(id) || '(name unknown)'
+  const isGroup = info ? (info.isGroup ?? ids.length > 2) : !!ev.isGroup
+  let out = `*🆔 ${isGroup ? 'Group' : 'Chat'} details*\n\n` +
+    `Name: ${info?.threadName || info?.name || (isGroup ? '(no group name)' : '(private chat)')}\n` +
+    `Thread ID: ${threadID}\n` +
+    `Members: ${ids.length || '?'}\n` +
+    `Your ID (the sender of this command): ${ev.senderID} — ${nm(String(ev.senderID))}\n`
+  out += `\n*Admins (${admins.length}):*\n` + (admins.length ? admins.map((a) => `• ${nm(a)} — ${a}`).join('\n') : '(none reported)')
+  out += `\n\n*Members:*\n` + (ids.length ? ids.map((x, i) => `${i + 1}. ${nm(x)} — ${x}`).join('\n') : '(Facebook did not give the member list)')
+  out += `\n\nUse these in Render:\nASADMD_FB_THREADS=${threadID}\nASADMD_FB_ADMINS=${[...new Set([...admins, String(ev.senderID)])].join(',')}`
+  return reply(out)
 }
 
-async function connect(getMainSock, attempt) {
-  let appState
-  try { appState = loadCookies() } catch (e) { console.log(`[messenger] ASADMD_FB_COOKIES is not usable: ${e?.message || e}`); return }
-  const fca = await loadFca()
-  if (!fca) { console.log('[messenger] no Messenger library installed (tried @dongdev/fca-unofficial, fca-unofficial, ws3-fca). Set ASADMD_FCA_PACKAGE or add one to package.json.'); return }
+async function cmdChangePrefix(rawArgs, reply) {
+  const v = rawArgs.trim()
+  if (!v) return reply(`Current prefix: *${getPrefix()}*\nUsage: +ChangePrefix <1-3 symbols>   e.g. +ChangePrefix !\nAllowed: ! # $ % & + , - . / : ; = ? ^ |  (no letters, digits, spaces or quotes). +ResetPrefix always brings back +.`)
+  if (/\s/.test(v)) return reply('⚠️ A prefix cannot contain spaces.')
+  const ok = validatePrefix(v)
+  if (!ok) return reply('⚠️ A prefix must be 1 to 3 symbols from:  ! # $ % & + , - . / : ; = ? ^ |\nLetters, digits, spaces and quotes (\' " ` “ ”) are not allowed.')
+  const saved = await setPrefix(ok)
+  return reply(`✅ Command prefix is now *${ok}* (for WhatsApp and Messenger).\nExample: ${ok}Help\n${saved ? 'Saved to Postgres and the Telegram backup.' : '⚠️ Could not save it to Postgres; it is kept on the disk/Telegram copy and active now.'}\nForgot it? Send *+ResetPrefix* — that always works.`)
+}
 
-  const retry = (why) => {
+const pendingDisconnect = new Map()
+async function cmdBotDisconnect(ev, args, reply) {
+  const key = `${ev.threadID}:${ev.senderID}`
+  const yes = /^(yes|confirm|haan|han|ok)$/i.test(args[0] || '')
+  const until = pendingDisconnect.get(key)
+  if (!yes || !until || until < Date.now()) {
+    pendingDisconnect.set(key, Date.now() + 60_000)
+    return reply('⚠️ This switches the *Facebook Messenger control room OFF* (WhatsApp and Gmail keep running) and deletes the saved Facebook login.\n\nTo really do it, send *+BotDisconnect yes* within 60 seconds. Anything else cancels.')
+  }
+  pendingDisconnect.delete(key)
+  await reply('✅ Disconnecting the Messenger part now. Saved Facebook login deleted.\n\nTo switch it on again: put FRESH cookies in the Render variable ASADMD_FB_COOKIES (different from the current ones) and redeploy. The old cookies will not log in again by themselves.')
+  await sleep(1500)
+  await shutdownMessenger(true)
+}
+
+// ─── one copy only: a lease row in Postgres ─────────────────────────
+// A redeploy starts the new copy while the old one still runs. Only the copy holding the lease talks to Facebook.
+const INSTANCE = crypto.randomBytes(6).toString('hex')
+const LEASE_MS = 75_000
+let leaseTimer = null
+let haveLease = false
+
+async function leaseTry() {
+  await pool.query('CREATE TABLE IF NOT EXISTS asadmd_fb_lease (id INT PRIMARY KEY, owner TEXT NOT NULL, until_ms BIGINT NOT NULL)')
+  const r = await pool.query(
+    `INSERT INTO asadmd_fb_lease (id, owner, until_ms) VALUES (1, $1, $2)
+     ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner, until_ms = EXCLUDED.until_ms
+     WHERE asadmd_fb_lease.owner = $1 OR asadmd_fb_lease.until_ms < $3
+     RETURNING owner`,
+    [INSTANCE, Date.now() + LEASE_MS, Date.now()]
+  )
+  return (r.rowCount || 0) > 0 || r.rows.length > 0
+}
+
+async function acquireLease(isStopped) {
+  let told = false
+  for (;;) {
+    if (isStopped()) return false
+    try {
+      if (await leaseTry()) { haveLease = true; break }
+      if (!told) { console.log('[messenger] another copy of the bot is still running — waiting for it to leave (only one may use the Facebook login)'); told = true }
+      await sleep(10_000)
+    } catch (e) {
+      console.log(`[messenger] could not check the one-copy lock (${String(e?.message || e).slice(0, 100)}) — continuing without it`)
+      return true
+    }
+  }
+  clearInterval(leaseTimer)
+  leaseTimer = setInterval(async () => {
+    try {
+      if (!(await leaseTry())) {
+        haveLease = false
+        console.log('[messenger] another copy took over — this copy stops using Facebook')
+        stopConnection()
+        acquireLease(isStopped).then((ok) => { if (ok && !isStopped()) connect(lastGetMain, 0, false).catch(() => {}) }).catch(() => {})
+      }
+    } catch { /* database hiccup: keep going, the lease is still ours until it expires */ }
+  }, 25_000)
+  leaseTimer.unref?.()
+  return true
+}
+
+async function releaseLease() {
+  clearInterval(leaseTimer); leaseTimer = null
+  if (!haveLease) return
+  haveLease = false
+  try { await Promise.race([pool.query('UPDATE asadmd_fb_lease SET until_ms = 0 WHERE id = 1 AND owner = $1', [INSTANCE]), sleep(3000)]) } catch { /* ignore */ }
+}
+
+// ─── start / connect ─────────────────────────────────────────────────
+let started = false
+let stopped = false
+let stopListen = null
+let retryTimer = null
+let saveTimer = null
+let lastGetMain = null
+
+function stopConnection() {
+  try { stopListen?.() } catch { /* ignore */ }
+  stopListen = null
+  clearTimeout(retryTimer); retryTimer = null
+  clearInterval(saveTimer); saveTimer = null
+  api = null
+}
+
+async function shutdownMessenger(wipe) {
+  stopped = true
+  stopConnection()
+  if (wipe) {
+    try {
+      await plainSet('fb_disabled', envHash(), 'fb-disconnect')
+      await stateClear(['fb_appstate'], 'fb-disconnect')
+    } catch (e) { console.log(`[messenger] could not clear the saved login: ${e?.message || e}`) }
+  }
+  await releaseLease()
+  console.log(`[messenger] control room ${wipe ? 'disconnected (+BotDisconnect), saved login deleted' : 'stopped'}`)
+}
+
+export function startFbControl({ getMainSock }) {
+  if (started) return
+  started = true
+  lastGetMain = getMainSock
+  const len = rawEnv().length
+  console.log(`[messenger] ASADMD_FB_COOKIES: ${len} characters${len ? '' : ' — Messenger control room is OFF (variable missing or empty)'}`)
+  if (!len) return
+  for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { stopped = true; stopConnection(); releaseLease() })
+  boot(getMainSock).catch((e) => console.log(`[messenger] could not start: ${e?.message || e}`))
+}
+
+async function boot(getMainSock) {
+  try { await bootRestore() } catch { /* the rest of the bot reports it */ }
+  const off = await plainGet('fb_disabled')
+  if (off && off === envHash()) {
+    console.log('[messenger] switched off by +BotDisconnect — it stays off until ASADMD_FB_COOKIES is replaced with fresh cookies')
+    return
+  }
+  if (!(await acquireLease(() => stopped))) return
+  await connect(getMainSock, 0, false)
+}
+
+async function saveState() {
+  try {
+    const st = api?.getAppState?.()
+    if (!Array.isArray(st) || !st.some((c) => c.key === 'c_user') || !st.some((c) => c.key === 'xs')) return
+    await secretSet('fb_appstate', { envHash: envHash(), at: Date.now(), state: st }, 'fb-login')
+  } catch (e) { console.log(`[messenger] could not save the login state: ${e?.message || e}`) }
+}
+
+async function connect(getMainSock, attempt, forceEnv) {
+  if (stopped) return
+  let appState = null
+  let source = 'env'
+  if (!forceEnv) {
+    // a login saved after an earlier run is fresher than the variable — unless the variable was replaced since
+    const saved = await secretGet('fb_appstate')
+    if (saved?.envHash === envHash() && Array.isArray(saved.state) && saved.state.some((c) => c.key === 'xs')) { appState = saved.state; source = 'saved' }
+  }
+  if (!appState) {
+    try { appState = loadCookies() } catch (e) { console.log(`[messenger] ASADMD_FB_COOKIES is not usable: ${e?.message || e}`); return }
+  }
+  let fca
+  try { fca = loadFca() } catch (e) { console.log(`[messenger] ${e?.message || e}\n[messenger] fix: add "@dongdev/fca-unofficial" to package.json dependencies (or set ASADMD_FCA_PACKAGE) and redeploy with a cleared build cache`); return }
+
+  const retry = (why, nextForceEnv = false) => {
+    if (stopped) return
     const wait = Math.min(60_000 * 2 ** attempt, 30 * 60_000)
     if (attempt >= 6) { console.log(`[messenger] giving up (${why}). Probably the cookies expired: put fresh ones in ASADMD_FB_COOKIES.`); return }
     console.log(`[messenger] ${why} — retrying in ${Math.round(wait / 60000)} min`)
-    setTimeout(() => connect(getMainSock, attempt + 1).catch(() => {}), wait).unref?.()
+    clearTimeout(retryTimer)
+    retryTimer = setTimeout(() => connect(getMainSock, attempt + 1, nextForceEnv).catch(() => {}), nextForceEnv ? 5000 : wait)
+    retryTimer.unref?.()
   }
 
+  console.log(`[messenger] logging in with the ${source === 'saved' ? 'saved login' : 'cookies from ASADMD_FB_COOKIES'} (${fca.name})…`)
   fca.login({ appState }, { logLevel: 'silent', forceLogin: true, selfListen: true, listenEvents: true, autoMarkRead: false, online: false }, (err, a) => {
-    if (err || !a) { retry(`login failed (${err?.error || err?.message || 'no answer'})`); return }
+    if (stopped) return
+    if (err || !a) { retry(`login failed (${err?.error || err?.message || 'no answer'})`, source === 'saved'); return }
     api = a
     attempt = 0
     try { api.setOptions({ listenEvents: true, selfListen: true, logLevel: 'silent', online: false }) } catch { /* older forks */ }
     const me = api.getCurrentUserID?.()
     console.log(`[messenger] ✅ control room online as ${me} (${fca.name})${ADMINS.size ? ` — ${ADMINS.size} admin(s)` : ' — OPEN to everyone in the chats (set ASADMD_FB_ADMINS to restrict)'}`)
-    let stop = null
+    saveState()
+    clearInterval(saveTimer)
+    saveTimer = setInterval(saveState, 6 * 3600_000)
+    saveTimer.unref?.()
     try {
-      stop = api.listenMqtt((e, ev) => {
+      stopListen = api.listenMqtt((e, ev) => {
+        if (stopped) return
         if (e) {
-          try { stop?.() } catch { /* ignore */ }
+          try { stopListen?.() } catch { /* ignore */ }
           return retry(`connection lost (${e?.error || e?.message || e})`)
         }
         if (!ev || (ev.type !== 'message' && ev.type !== 'message_reply')) return

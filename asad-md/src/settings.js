@@ -9,12 +9,13 @@
 // whatever the prefix is, and ASADMD_PREFIX can set the first-run default.
 
 import { pool } from './store.js'
+import { kvGet, kvSet } from './kvlocal.js'
 
 export const DEFAULT_PREFIX = '+'
 
-// 1-2 symbols. Not letters/digits/spaces, and not WhatsApp formatting characters
+// 1-3 symbols. Not letters/digits/spaces, and not WhatsApp formatting characters
 // (* _ ~ `) or '@' (mentions) or '<' '>' (quotes / tags).
-const PREFIX_RE = /^[!#$%&+,\-./:;=?^|]{1,2}$/
+const PREFIX_RE = /^[!#$%&+,\-./:;=?^|]{1,3}$/
 
 export function validatePrefix(p) {
   const v = String(p ?? '').trim()
@@ -36,9 +37,18 @@ async function ensureTable() {
 
 export async function loadSettings() {
   try {
-    await ensureTable()
-    const r = await pool.query("SELECT value FROM asadmd_settings WHERE key = 'prefix'")
-    const saved = validatePrefix(r.rows[0]?.value)
+    // the copy in kv.json (server disk -> Telegram backup) wins; Postgres is the fallback
+    let saved = null
+    try {
+      const { bootRestore } = await import('./sync.js')
+      await bootRestore() // make sure a fresh disk has been refilled from Telegram/Neon first
+      saved = validatePrefix(await kvGet('prefix'))
+    } catch { /* ignore */ }
+    if (!saved) {
+      await ensureTable()
+      const r = await pool.query("SELECT value FROM asadmd_settings WHERE key = 'prefix'")
+      saved = validatePrefix(r.rows[0]?.value)
+    }
     if (saved) current = saved
     ready = true
     console.log(`[settings] command prefix is "${current}"`)
@@ -55,13 +65,19 @@ export async function setPrefix(p) {
   const v = validatePrefix(p)
   if (!v) throw new Error('invalid prefix')
   current = v // switch immediately; persistence below is best-effort
+  try { await kvSet('prefix', v) } catch { /* disk copy (and so the Telegram backup) is best-effort too */ }
   try {
     if (!ready) { await ensureTable(); ready = true }
-    await pool.query(
-      `INSERT INTO asadmd_settings (key, value, updated_at) VALUES ('prefix', $1, $2)
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-      [v, Date.now()]
-    )
+    try {
+      await pool.query(
+        `INSERT INTO asadmd_settings (key, value, updated_at) VALUES ('prefix', $1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+        [v, Date.now()]
+      )
+    } catch (e) {
+      if (!/updated_at/i.test(String(e?.message))) throw e // the table was created without that column: plain insert
+      await pool.query(`INSERT INTO asadmd_settings (key, value) VALUES ('prefix', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [v])
+    }
   } catch (e) {
     console.log(`[settings] could not save prefix (active until restart): ${e?.message || e}`)
     return false
