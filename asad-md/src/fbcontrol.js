@@ -72,13 +72,17 @@ function loadCookies() {
 
 // the library is loaded with require() (like the working project does) and every failure is printed
 let fcaCache = null
-function loadFca() {
+async function loadFca() {
   if (fcaCache) return fcaCache
   const names = [process.env.ASADMD_FCA_PACKAGE, '@dongdev/fca-unofficial', 'fca-unofficial', 'ws3-fca'].filter(Boolean)
   const problems = []
   for (const n of names) {
     try {
-      const mod = require(n)
+      let mod
+      try { mod = require(n) } catch (e) {
+        if (e?.code === 'MODULE_NOT_FOUND' && String(e.message).includes(`'${n}'`)) throw e
+        mod = await import(n) // an ES-module-only build: require() cannot load it
+      }
       const login = typeof mod === 'function' ? mod : mod.login || mod.default?.login || (typeof mod.default === 'function' ? mod.default : null)
       if (typeof login === 'function') { fcaCache = { login, name: n }; return fcaCache }
       problems.push(`${n}: loaded but has no login function`)
@@ -577,7 +581,7 @@ async function connect(getMainSock, attempt, forceEnv) {
     try { appState = loadCookies() } catch (e) { flog(`ASADMD_FB_COOKIES is not usable: ${e?.message || e}`); return }
   }
   let fca
-  try { fca = loadFca() } catch (e) { flog(`${e?.message || e}\n[messenger] fix: add "@dongdev/fca-unofficial" to package.json dependencies (or set ASADMD_FCA_PACKAGE) and redeploy with a cleared build cache`); return }
+  try { fca = await loadFca() } catch (e) { flog(`${e?.message || e}\n[messenger] fix: add "@dongdev/fca-unofficial" to package.json dependencies (or set ASADMD_FCA_PACKAGE) and redeploy with a cleared build cache`); return }
 
   const retry = (why, nextForceEnv = false) => {
     if (stopped) return
