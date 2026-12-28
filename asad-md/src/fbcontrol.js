@@ -581,7 +581,7 @@ async function connect(getMainSock, attempt, forceEnv) {
     try { appState = loadCookies() } catch (e) { flog(`ASADMD_FB_COOKIES is not usable: ${e?.message || e}`); return }
   }
   let fca
-  try { fca = await loadFca() } catch (e) { flog(`${e?.message || e}\n[messenger] fix: add "@dongdev/fca-unofficial" to package.json dependencies (or set ASADMD_FCA_PACKAGE) and redeploy with a cleared build cache`); return }
+  try { fca = await loadFca() } catch (e) { flog(`${e?.message || e}\n[messenger] fix: look at the Render BUILD log for "[build] Messenger library" (the Dockerfile installs it in its own step), or set ASADMD_FCA_PACKAGE`); return }
 
   const retry = (why, nextForceEnv = false) => {
     if (stopped) return

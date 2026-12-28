@@ -14,7 +14,6 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "@dongdev/fca-unofficial": "^4.0.3",
     "@whiskeysockets/baileys": "7.0.0-rc14",
     "express": "^4.19.2",
     "pg": "^8.13.1",
