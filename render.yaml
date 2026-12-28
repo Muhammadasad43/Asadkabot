@@ -5,13 +5,9 @@ services:
     plan: free
     healthCheckPath: /
     envVars:
-      # Messenger control room / AI / Gmail / backups (values are set in the Render dashboard)
-      - key: ASADMD_FB_COOKIES
+      - key: GEMINI_API
         sync: false
-      - key: ASADMD_FB_ADMINS
-        sync: false
-      - key: ASADMD_FB_THREADS
-        sync: false
+      # AI / Gmail / backups (values are set in the Render dashboard)
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL

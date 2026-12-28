@@ -7,7 +7,7 @@
 //   reply to a message with +ChatGPT [question]  answers about that message (text or photo)
 //   send / reply to a photo with +ChatGPT [question]  reads the photo (OCR + understanding)
 //
-// AI: Gemini first when GEMINI_API_KEY is set (GEMINI_MODEL, default gemini-2.5-flash), otherwise / on any failure
+// AI: Gemini first when GEMINI_API (or GEMINI_API_KEY) is set (GEMINI_MODEL, default gemini-2.5-flash), otherwise / on any failure
 // the models served by Pollinations (same API keys as the Flask app).
 
 import pino from 'pino'
@@ -41,10 +41,10 @@ function loadKeys() {
 }
 
 // ─── text / vision model ───────────────────────────────────────────────
-// Gemini (Google) is tried first when GEMINI_API_KEY is set. Text-only conversations only: anything with an
+// Gemini (Google) is tried first when GEMINI_API (or GEMINI_API_KEY) is set. Text-only conversations only: anything with an
 // image (or any Gemini error / rate limit) falls through to Pollinations below.
 async function callGemini(messages, timeout) {
-  const key = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim()
+  const key = (process.env.GEMINI_API || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim()
   if (!key) return null
   if (messages.some((m) => Array.isArray(m.content) && m.content.some((p) => p?.type && p.type !== 'text'))) return null
   const textOf = (c) => (Array.isArray(c) ? c.map((p) => p?.text || '').join('\n') : String(c ?? ''))

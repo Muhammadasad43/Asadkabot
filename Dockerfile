@@ -4,14 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/asad-md
 COPY asad-md/package.json ./
-# Messenger library install: build tools only live in this throw-away stage
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
-    && rm -rf /var/lib/apt/lists/*
 RUN npm install --omit=dev
-RUN npm install --omit=dev --no-save @dongdev/fca-unofficial@^4.0.3 \
-    || npm install --omit=dev --no-save --ignore-scripts @dongdev/fca-unofficial@^4.0.3 \
-    || echo "[build] WARNING: Messenger library could not be installed"
-RUN node -e "try{require('@dongdev/fca-unofficial');console.log('[build] Messenger library OK')}catch(e){console.log('[build] WARNING Messenger library missing: '+e.message)}"
 
 FROM python:3.12-slim
 COPY --from=node:22-slim /usr/local/bin/node /usr/local/bin/node

@@ -3,6 +3,8 @@ import { pool } from './store.js'
 import { kvGet, kvSet } from './kvlocal.js'
 import { callModel } from './chatgpt.js'
 import { webContext, pageText, stripTags } from './web.js'
+import { dateLines } from './datelines.js'
+import { sendMailDigest } from './maildigest.js'
 
 const API_ROOT = 'https://generativelanguage.googleapis.com/v1beta'
 const FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash']
@@ -485,7 +487,7 @@ function splitMessage(text, size = CHUNK_SIZE) {
 function formatBriefing({ text, sources }, slotAt) {
   const date = new Date(slotAt + PKT_OFFSET_MS)
   const stamp = `${String(date.getUTCDate()).padStart(2, '0')}/${String(date.getUTCMonth() + 1).padStart(2, '0')}/${date.getUTCFullYear()}`
-  const lines = [`📰 *Pakistan & World News* • ${stamp} • PKT`, '', text]
+  const lines = [`📰 *Pakistan & World News* • ${stamp} • PKT`, ...dateLines(slotAt), '', text]
   if (sources.length) {
     lines.push('', '*Sources*')
     for (const source of sources.slice(0, 8)) lines.push(`• ${source.title}: ${source.uri}`)
@@ -580,6 +582,8 @@ async function sendNews(getSock, slot) {
       [key, Date.now()]
     )
     console.log(`[news] sent ${key} to the bot's own WhatsApp chat`)
+    // the Gmail summary follows the news (does nothing unless Gmail is configured; a mail problem never affects the news)
+    await sendMailDigest(sock, ownJid, { advance: true }).catch(() => {})
   } catch (error) {
     const message = String(error?.message || error).slice(0, 500)
     await pool.query(
@@ -608,6 +612,7 @@ async function waitForSock(getSock) {
 }
 
 let manualBusy = false
+let mainGetSock = null
 
 // Builds one briefing now and sends it to `jid` (or the exact error).
 async function sendBriefingNow(sock, jid, quoted) {
@@ -620,6 +625,8 @@ async function sendBriefingNow(sock, jid, quoted) {
     await sock.sendMessage(jid, { text: '📰 Preparing the news… this can take up to a minute.' }, quoted ? { quoted } : {})
     const result = await generateWithGemini(buildNewsPrompt())
     for (const part of formatBriefing(result, Date.now())) await sock.sendMessage(jid, { text: part })
+    // main device only, and only in its own chat: the mail summary never goes to linked devices or other chats
+    if (mainGetSock?.() === sock && sock.user?.id && jid === jidNormalizedUser(sock.user.id)) await sendMailDigest(sock, jid, { advance: false }).catch(() => {})
     console.log('[news] manual briefing sent')
   } catch (error) {
     const message = String(error?.message || error).slice(0, 500)
@@ -683,6 +690,7 @@ async function bootBriefing(getSock) {
 }
 
 export function startDailyNews(getSock) {
+  mainGetSock = getSock
   let started = false
   const tick = async () => {
     try {

@@ -38,7 +38,6 @@ import { loadSettings, toCanonical } from './settings.js';
 import { backupRouter, BACKUP_PORT } from './backup.js';
 import { getLiveWaVersion } from './wa-version.js';
 import { startDailyNews } from './news.js';
-import { startFbControl } from './fbcontrol.js';
 import { recordRecent } from './recent.js';
 import { autoreplyObserve } from './autoreply.js';
 
@@ -429,7 +428,6 @@ async function start() {
       setConnState('open');
       currentSock = sock;
       setMainSock(sock);
-      startFbControl({ getMainSock: () => currentSock }); // Messenger control room: starts once, later calls do nothing
       setSchedulerOnline(true);
       reconnectAttempts = 0;
       const ownJid = jidNormalizedUser(sock.user.id);
@@ -554,7 +552,6 @@ startWatchdog();
 startScheduler(() => currentSock);
 startDailyNews(() => currentSock);
 startConvo({ getMainSock: () => currentSock, getDeviceSock });
-startFbControl({ getMainSock: () => currentSock }); // Messenger control room (logs its state; stays off without ASADMD_FB_COOKIES)
 start().catch((e) => {
   console.error('[Asad MD] Fatal error while starting:', e);
   process.exit(1);

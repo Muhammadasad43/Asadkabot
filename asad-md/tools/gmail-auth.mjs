@@ -13,7 +13,7 @@ const secret = process.env.GOOGLE_CLIENT_SECRET
 if (!id || !secret) { console.log('Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET first.'); process.exit(1) }
 const PORT = 8085
 const redirect = `http://localhost:${PORT}`
-const scope = 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send'
+const scope = 'https://www.googleapis.com/auth/gmail.readonly' // read-only is all the daily summary needs
 const url = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({ client_id: id, redirect_uri: redirect, response_type: 'code', scope, access_type: 'offline', prompt: 'consent' })
 
 const server = http.createServer(async (req, res) => {
