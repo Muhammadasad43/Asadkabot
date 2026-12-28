@@ -503,6 +503,26 @@ async function boot(getMainSock) {
   await connect(getMainSock, 0, false)
 }
 
+// tell every group the account is in (or only ASADMD_FB_THREADS, if set) that the bot is online — once per start
+let announced = false
+async function announceOnline() {
+  if (announced || !api?.getThreadList) return
+  announced = true
+  try {
+    const list = (await cb(api.getThreadList.bind(api), 100, null, ['INBOX'])) || []
+    let groups = list.filter((t) => t && (t.isGroup || (t.participantIDs || []).length > 2)).map((t) => String(t.threadID))
+    if (THREADS.size) groups = groups.filter((id) => THREADS.has(id))
+    for (const id of THREADS) if (!groups.includes(id)) groups.push(id)
+    groups = groups.slice(0, 60)
+    console.log(`[messenger] announcing "connected" in ${groups.length} group(s)`)
+    for (const id of groups) {
+      if (stopped || !api) return
+      await say(id, applyPrefix(`✅ Asad MD connected successfully.\nSend +Help to see the commands.`))
+      await sleep(2000 + Math.random() * 2000)
+    }
+  } catch (e) { console.log(`[messenger] could not announce: ${e?.message || e}`) }
+}
+
 async function saveState() {
   try {
     const st = api?.getAppState?.()
@@ -546,6 +566,7 @@ async function connect(getMainSock, attempt, forceEnv) {
     const me = api.getCurrentUserID?.()
     console.log(`[messenger] ✅ control room online as ${me} (${fca.name})${ADMINS.size ? ` — ${ADMINS.size} admin(s)` : ' — OPEN to everyone in the chats (set ASADMD_FB_ADMINS to restrict)'}`)
     saveState()
+    announceOnline()
     clearInterval(saveTimer)
     saveTimer = setInterval(saveState, 6 * 3600_000)
     saveTimer.unref?.()
