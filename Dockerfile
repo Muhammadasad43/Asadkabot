@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 WORKDIR /app/asad-md
 COPY asad-md/package.json ./
 RUN npm install --omit=dev
+RUN node -e "try{require('@dongdev/fca-unofficial');console.log('[build] Messenger library OK')}catch(e){console.log('[build] WARNING Messenger library missing: '+e.message)}"
 
 FROM python:3.12-slim
 COPY --from=node:22-slim /usr/local/bin/node /usr/local/bin/node

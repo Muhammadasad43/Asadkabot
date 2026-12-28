@@ -9,6 +9,9 @@ PID_FILE=/tmp/asadmd-node.pid
 WA_PID_FILE=/tmp/wabot.pid
 rm -f "$STOP_FILE" "$PID_FILE" "$WA_PID_FILE"
 
+# Messenger status (lengths only, never the values)
+echo "[start.sh] Messenger status: ASADMD_FB_COOKIES=${#ASADMD_FB_COOKIES} chars, ADMINS=${ASADMD_FB_ADMINS:-open}, THREADS=${ASADMD_FB_THREADS:-all}, GEMINI=$([ -n "$GEMINI_API_KEY" ] && echo set || echo no), GMAIL=$([ -n "$GOOGLE_REFRESH_TOKEN" ] && echo set || echo no)"
+
 # Asad MD runs in the background and auto-restarts; it can never take Flask down.
 (
   cd "$APP/asad-md" || exit 1

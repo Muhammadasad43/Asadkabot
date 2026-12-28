@@ -5,6 +5,29 @@ services:
     plan: free
     healthCheckPath: /
     envVars:
+      # Messenger control room / AI / Gmail / backups (values are set in the Render dashboard)
+      - key: ASADMD_FB_COOKIES
+        sync: false
+      - key: ASADMD_FB_ADMINS
+        sync: false
+      - key: ASADMD_FB_THREADS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REFRESH_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: ASADMD_BACKUP_KEY
+        sync: false
       # Flask app
       - key: POLLINATIONS_API_KEY
         sync: false
