@@ -31,6 +31,7 @@ import {
 import { getLiveWaVersion } from './wa-version.js'
 import { persistDevicesNow } from './devstore.js'
 import { tgBackupNow } from './tgbackup.js'
+import { registerLink, unregisterLink, pingSock } from './watchdog.js'
 import { normalizePhone, formatPkt, cmdSchedule, cmdScheduleList, cmdUnschedule, purgeSchedulesFor } from './schedule.js'
 import { downloadVoice, downloadPhoto, saveVideoLater, wantsVideo, downloadViewOnce, labelMedia, unwrapMessage, flattenMessage, viewOnceExtension } from './media.js'
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
@@ -405,6 +406,7 @@ async function stopSession(phone, { logout = false } = {}) {
   }
   teardownSocket(session)
   sessions.delete(phone)
+  unregisterLink(`device ${phone}`)
 }
 
 async function failPairing(session, why) {
@@ -420,20 +422,14 @@ async function failPairing(session, why) {
   )
 }
 
-// "Connected Online ✅" goes to the device's own chat after every deploy/start, and again after a real outage
-// (more than 3 minutes). Quick reconnects (the watchdog refresh) stay silent.
+// "Connected Online ✅" goes to the device's own chat once after every deploy/start (never again after an outage).
 async function announceDeviceOnline(session, sock, outageMs) {
   try {
     const now = Date.now()
-    const afterOutage = outageMs > 180_000
-    if (session.announced && !afterOutage) return
-    if (now - (session.lastAnnounceAt || 0) < 120_000) return
+    if (session.announced) return
     session.announced = true
-    session.lastAnnounceAt = now
     if (!sock.user?.id) return
-    await sock.sendMessage(jidNormalizedUser(sock.user.id), {
-      text: `*Connected Online* ✅${afterOutage ? `\n_(back after ${Math.round(outageMs / 60000)} min offline)_` : ''}`,
-    })
+    await sock.sendMessage(jidNormalizedUser(sock.user.id), { text: '*Connected Online* ✅' })
   } catch (e) {
     console.log(`[device ${session.phone}] could not send the online notice: ${e?.message || e}`)
   }
@@ -575,7 +571,13 @@ async function openSocket(session) {
     if (type !== 'notify' && type !== 'append') return
     recordRecent(phone, messages) // short in-memory history for +ChatGPT summary
     for (const m of messages) autoreplyObserve(phone, sock, m, type) // +Autoreply
-    if (type === 'notify') await handleDeviceUpsert(phone, sock, session.row, messages)
+    // Commands run FIRST; saving the messages happens in the background, one batch at a time, so a slow or failing
+    // save (database, media download) can never block a command.
+    if (type === 'notify') {
+      session.archiveChain = (session.archiveChain || Promise.resolve())
+        .then(() => handleDeviceUpsert(phone, sock, session.row, messages))
+        .catch((e) => console.log(`[device ${phone}] archive error: ${e?.message || e}`))
+    }
     for (let m of messages) {
       if (m?.key?.fromMe && m.message) {
         const ts = tsSeconds(m.messageTimestamp)
@@ -622,41 +624,7 @@ async function openSocket(session) {
   })
 }
 
-// ─── watchdog for the linked devices ──────────────────────────────────
-// Same two failures as the main number: (1) a socket that is "open" but WhatsApp no longer delivers anything to it
-// (commands get no reply, nothing is recorded, WhatsApp shows "last active: yesterday"), (2) a socket that closed
-// or hung and never came back. Both are fixed by opening a fresh connection.
-const QUIET_MIN = Number(process.env.ASADMD_QUIET_RECONNECT_MIN ?? 30)
-let deviceWatchdog = null
-function startDeviceWatchdog() {
-  if (deviceWatchdog) return
-  deviceWatchdog = setInterval(() => {
-    const now = Date.now()
-    for (const session of sessions.values()) {
-      try {
-        if (session.stopped || session.pairing || !session.sock) continue
-        const phone = session.phone
-        if (session.online) {
-          const idle = now - Math.max(session.lastInboundAt || 0, session.stateSince || 0)
-          if (QUIET_MIN > 0 && idle > QUIET_MIN * 60_000 && now - (session.lastRefreshAt || 0) > QUIET_MIN * 60_000) {
-            session.lastRefreshAt = now
-            console.log(`[device ${phone}] nothing received for ${Math.round(idle / 60000)} min — refreshing the connection`)
-            session.sock.end(new Error('watchdog: no incoming events'))
-          }
-        } else if (now - (session.stateSince || now) > 180_000 && now - (session.lastForceAt || 0) > 180_000) {
-          session.lastForceAt = now
-          console.log(`[device ${phone}] offline for 3 min with no reconnect — opening a new connection`)
-          clearTimeout(session.retryTimer)
-          openSocket(session).catch((e) => console.log(`[device ${phone}] reconnect failed: ${e?.message || e}`))
-        }
-      } catch (e) { console.log(`[device] watchdog error: ${e?.message || e}`) }
-    }
-  }, 60_000)
-  deviceWatchdog.unref?.()
-}
-
 async function createSession(row, { pairing, adminJid }) {
-  startDeviceWatchdog()
   const phone = row.phone
   await stopSession(phone) // never two sockets for one number
   const auth = await useDeviceAuthState(phone)
@@ -667,6 +635,20 @@ async function createSession(row, { pairing, adminJid }) {
     resolveCode: null, pairTimer: null, retryTimer: null, userName: null,
   }
   sessions.set(phone, session)
+  // the shared watchdog (watchdog.js) keeps this device alive, exactly like the main number
+  registerLink(`device ${phone}`, {
+    snapshot: () => {
+      if (session.stopped || sessions.get(phone) !== session) return false
+      if (session.pairing) return null
+      return { online: !!session.online, since: session.stateSince || Date.now(), lastInbound: session.lastInboundAt || 0 }
+    },
+    ping: () => pingSock(session.sock),
+    reconnect: (why) => { try { session.sock?.end(new Error(`watchdog: ${why}`)) } catch { /* ignore */ } },
+    reopen: () => {
+      clearTimeout(session.retryTimer)
+      return openSocket(session).catch((e) => console.log(`[device ${phone}] reconnect failed: ${e?.message || e}`))
+    },
+  })
   if (pairing) {
     // Give up (and free the memory) if nobody finishes the link in time.
     session.pairTimer = setTimeout(() => {

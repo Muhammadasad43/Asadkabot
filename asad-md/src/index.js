@@ -37,6 +37,7 @@ import { startConvo, consumeConvoUpload } from './convo.js';
 import { loadSettings, toCanonical } from './settings.js';
 import { backupRouter, BACKUP_PORT } from './backup.js';
 import { getLiveWaVersion } from './wa-version.js';
+import { registerLink, pingSock } from './watchdog.js';
 import { startDailyNews } from './news.js';
 import { recordRecent } from './recent.js';
 import { autoreplyObserve } from './autoreply.js';
@@ -272,78 +273,35 @@ async function ownSessionSweep(sock) {
 }
 
 // ---------- connection watchdog ----------
-// A WhatsApp socket can go silently dead (no 'close' event): the process looks fine, the
-// agent keeps working, but the main number stops receiving commands. This watchdog pings
-// WhatsApp every 45 s and forces a reconnect when the link does not answer, or when a
-// connection attempt hangs for too long.
+// One shared watchdog (watchdog.js) watches this main connection and every linked device: half-dead sockets
+// (sending works, nothing is received), dead pings, and connections that never came back.
 let activeSock = null;
 let connState = 'connecting'; // 'connecting' | 'open' | 'closed'
 let stateSince = Date.now();
-let pingFails = 0;
 let lastReconnectAt = 0;
-// "Half-dead" socket: pings and sending (news) still work, but WhatsApp has stopped delivering incoming messages, so
-// commands get no reply and nothing is recorded. Any incoming event counts as proof that receiving works; if nothing
-// arrives for a while the connection is refreshed (a new stream also makes WhatsApp resend what was missed).
-const QUIET_MIN = Number(process.env.ASADMD_QUIET_RECONNECT_MIN ?? 30);
 let lastInboundAt = Date.now();
-let lastQuietRefresh = 0;
 const setConnState = (st) => {
   connState = st;
   stateSince = Date.now();
-  pingFails = 0;
 };
 
-async function pingWhatsApp(sock) {
-  await Promise.race([
-    sock.query({
-      tag: 'iq',
-      attrs: { to: '@s.whatsapp.net', type: 'get', xmlns: 'w:p' },
-      content: [{ tag: 'ping', attrs: {} }],
-    }),
-    new Promise((_, rej) => setTimeout(() => rej(new Error('ping timeout')), 20_000)),
-  ]);
-}
-
 function startWatchdog() {
-  setInterval(async () => {
-    const s = activeSock;
-    if (!s) return;
-    try {
-      if (connState === 'open') {
-        const idleMs = Date.now() - Math.max(lastInboundAt, stateSince);
-        if (QUIET_MIN > 0 && idleMs > QUIET_MIN * 60_000 && Date.now() - lastQuietRefresh > QUIET_MIN * 60_000) {
-          lastQuietRefresh = Date.now();
-          console.log(`[watchdog] nothing received for ${Math.round(idleMs / 60000)} min — refreshing the connection so incoming messages keep arriving`);
-          s.end(new Error('watchdog: no incoming events'));
-          return;
+  registerLink('main', {
+    snapshot: () => (activeSock ? { online: connState === 'open', since: stateSince, lastInbound: lastInboundAt } : null),
+    ping: () => pingSock(activeSock),
+    reconnect: (why) => { try { activeSock?.end(new Error(`watchdog: ${why}`)); } catch { /* ignore */ } },
+    reopen: () => {
+      const s = activeSock;
+      lastReconnectAt = Date.now();
+      try { s?.end(new Error('watchdog: stuck connecting')); } catch { /* ignore */ }
+      // if end() produced no 'close' event, start a fresh socket ourselves
+      setTimeout(() => {
+        if (s === activeSock && connState !== 'open') {
+          start().catch((e) => console.error('[watchdog] restart failed:', e?.message || e));
         }
-        try {
-          await pingWhatsApp(s);
-          pingFails = 0;
-        } catch (e) {
-          pingFails += 1;
-          console.log(`[watchdog] WhatsApp did not answer (${pingFails}/2): ${e?.message || e}`);
-          if (pingFails >= 2 && s === activeSock) {
-            console.log('[watchdog] connection is dead — reconnecting now');
-            pingFails = 0;
-            s.end(new Error('watchdog: connection lost'));
-          }
-        }
-      } else if (Date.now() - stateSince > 150_000 && Date.now() - lastReconnectAt > 150_000) {
-        console.log(`[watchdog] stuck in "${connState}" for 2.5 min — forcing a new connection`);
-        lastReconnectAt = Date.now();
-        try { s.end(new Error('watchdog: stuck connecting')); } catch { /* ignore */ }
-        // if end() produced no 'close' event, start a fresh socket ourselves
-        setTimeout(() => {
-          if (s === activeSock && connState !== 'open') {
-            start().catch((e) => console.error('[watchdog] restart failed:', e?.message || e));
-          }
-        }, 5000);
-      }
-    } catch (e) {
-      console.log(`[watchdog] error: ${e?.message || e}`);
-    }
-  }, 45_000);
+      }, 5000);
+    },
+  });
 }
 
 // "Bot Connected Successfully" goes to my own chat when the bot starts, and again after a real
@@ -354,7 +312,7 @@ let lastAnnounceAt = 0;
 async function announceConnected(sock, ownJid) {
   try {
     const now = Date.now();
-    if (announcedOnce && !(lastClosedAt && now - lastClosedAt > 180_000)) return;
+    if (announcedOnce) return; // once per deploy/start (not again after an outage)
     if (now - lastAnnounceAt < 120_000) return;
     announcedOnce = true;
     lastAnnounceAt = now;
