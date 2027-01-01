@@ -29,6 +29,8 @@ import {
   devList, devGet, devUpsertPending, devPatch, devAuthGet, devAuthSet, devAuthDel, devAuthWipe,
 } from './devstore.js'
 import { getLiveWaVersion } from './wa-version.js'
+import { persistDevicesNow } from './devstore.js'
+import { tgBackupNow } from './tgbackup.js'
 import { normalizePhone, formatPkt, cmdSchedule, cmdScheduleList, cmdUnschedule, purgeSchedulesFor } from './schedule.js'
 import { downloadVoice, downloadPhoto, saveVideoLater, wantsVideo, downloadViewOnce, labelMedia, unwrapMessage, flattenMessage, viewOnceExtension } from './media.js'
 import { messageText, findContextInfo, numberRegex } from './handlers.js'
@@ -54,9 +56,23 @@ const MAX_DEVICES = (() => {
 // Everything below works on the server disk / memory. Neon and Telegram only get copies
 // (at shutdown, redeploy, the safety sync and the Telegram backup timer).
 
+// Saved messages live on the server disk at once; a copy goes to Telegram (encrypted) soon after new ones arrive,
+// at most once per ASADMD_DEVICE_BACKUP_MIN minutes (default 15) — not only at the slow 2-hour timer.
+const DEVICE_BACKUP_MIN = Number(process.env.ASADMD_DEVICE_BACKUP_MIN ?? 15)
+let deviceBackupTimer = null
+function scheduleDeviceBackup() {
+  if (deviceBackupTimer || !(DEVICE_BACKUP_MIN > 0)) return
+  deviceBackupTimer = setTimeout(async () => {
+    deviceBackupTimer = null
+    try { persistDevicesNow(); await tgBackupNow('devices') } catch { /* best effort */ }
+  }, DEVICE_BACKUP_MIN * 60_000)
+  deviceBackupTimer.unref?.()
+}
+
 async function deviceSaveMessage(phone, msg) {
   await restoreDevices()
   devSaveMessage(phone, msg)
+  scheduleDeviceBackup()
 }
 async function deviceGetById(phone, id) {
   await restoreDevices()
@@ -404,6 +420,25 @@ async function failPairing(session, why) {
   )
 }
 
+// "Connected Online ✅" goes to the device's own chat after every deploy/start, and again after a real outage
+// (more than 3 minutes). Quick reconnects (the watchdog refresh) stay silent.
+async function announceDeviceOnline(session, sock, outageMs) {
+  try {
+    const now = Date.now()
+    const afterOutage = outageMs > 180_000
+    if (session.announced && !afterOutage) return
+    if (now - (session.lastAnnounceAt || 0) < 120_000) return
+    session.announced = true
+    session.lastAnnounceAt = now
+    if (!sock.user?.id) return
+    await sock.sendMessage(jidNormalizedUser(sock.user.id), {
+      text: `*Connected Online* ✅${afterOutage ? `\n_(back after ${Math.round(outageMs / 60000)} min offline)_` : ''}`,
+    })
+  } catch (e) {
+    console.log(`[device ${session.phone}] could not send the online notice: ${e?.message || e}`)
+  }
+}
+
 async function openSocket(session) {
   const phone = session.phone
   if (session.stopped) return
@@ -470,6 +505,8 @@ async function openSocket(session) {
     }
 
     if (connection === 'open') {
+      const outageMs = session.offlineSince ? Date.now() - session.offlineSince : 0
+      session.offlineSince = null
       session.online = true
       session.stateSince = Date.now()
       session.lastInboundAt = Date.now()
@@ -481,12 +518,16 @@ async function openSocket(session) {
         session.pairing = false
         clearTimeout(session.pairTimer)
         await notifyAdmin(session, `✅ +${phone} is now linked${session.userName ? ` (${session.userName})` : ''}. It stays connected while the server is running.`)
+        session.announced = true // the "linked" message above is the notice for this connection
+      } else {
+        announceDeviceOnline(session, sock, outageMs)
       }
     }
 
     if (connection === 'close') {
       session.online = false
       session.stateSince = Date.now()
+      if (!session.offlineSince) session.offlineSince = Date.now()
       const statusCode = lastDisconnect?.error?.output?.statusCode
       const msg = lastDisconnect?.error?.message
       console.log(`[device ${phone}] connection closed (code ${statusCode ?? 'unknown'}${msg ? `: ${msg}` : ''})`)
