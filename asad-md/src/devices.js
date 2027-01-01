@@ -428,7 +428,15 @@ async function openSocket(session) {
   })
   session.sock = sock
   live.set(phone, { sock })
+  session.stateSince = Date.now()
+  session.lastInboundAt = Date.now()
   let askedForCode = false
+
+  // any incoming WhatsApp event proves this socket can still RECEIVE (used by the watchdog below)
+  sock.ev.process((events) => {
+    if (session.sock !== sock) return
+    for (const k of Object.keys(events)) if (k !== 'creds.update' && k !== 'connection.update') { session.lastInboundAt = Date.now(); break }
+  })
 
   sock.ev.on('creds.update', () => { saveCreds().catch((e) => console.log(`[device ${phone}] save creds failed: ${e?.message || e}`)) })
 
@@ -463,6 +471,8 @@ async function openSocket(session) {
 
     if (connection === 'open') {
       session.online = true
+      session.stateSince = Date.now()
+      session.lastInboundAt = Date.now()
       session.attempts = 0
       session.userName = sock.user?.name || null
       await setDeviceStatus(phone, 'linked').catch(() => {})
@@ -476,6 +486,7 @@ async function openSocket(session) {
 
     if (connection === 'close') {
       session.online = false
+      session.stateSince = Date.now()
       const statusCode = lastDisconnect?.error?.output?.statusCode
       const msg = lastDisconnect?.error?.message
       console.log(`[device ${phone}] connection closed (code ${statusCode ?? 'unknown'}${msg ? `: ${msg}` : ''})`)
@@ -570,7 +581,41 @@ async function openSocket(session) {
   })
 }
 
+// ─── watchdog for the linked devices ──────────────────────────────────
+// Same two failures as the main number: (1) a socket that is "open" but WhatsApp no longer delivers anything to it
+// (commands get no reply, nothing is recorded, WhatsApp shows "last active: yesterday"), (2) a socket that closed
+// or hung and never came back. Both are fixed by opening a fresh connection.
+const QUIET_MIN = Number(process.env.ASADMD_QUIET_RECONNECT_MIN ?? 30)
+let deviceWatchdog = null
+function startDeviceWatchdog() {
+  if (deviceWatchdog) return
+  deviceWatchdog = setInterval(() => {
+    const now = Date.now()
+    for (const session of sessions.values()) {
+      try {
+        if (session.stopped || session.pairing || !session.sock) continue
+        const phone = session.phone
+        if (session.online) {
+          const idle = now - Math.max(session.lastInboundAt || 0, session.stateSince || 0)
+          if (QUIET_MIN > 0 && idle > QUIET_MIN * 60_000 && now - (session.lastRefreshAt || 0) > QUIET_MIN * 60_000) {
+            session.lastRefreshAt = now
+            console.log(`[device ${phone}] nothing received for ${Math.round(idle / 60000)} min — refreshing the connection`)
+            session.sock.end(new Error('watchdog: no incoming events'))
+          }
+        } else if (now - (session.stateSince || now) > 180_000 && now - (session.lastForceAt || 0) > 180_000) {
+          session.lastForceAt = now
+          console.log(`[device ${phone}] offline for 3 min with no reconnect — opening a new connection`)
+          clearTimeout(session.retryTimer)
+          openSocket(session).catch((e) => console.log(`[device ${phone}] reconnect failed: ${e?.message || e}`))
+        }
+      } catch (e) { console.log(`[device] watchdog error: ${e?.message || e}`) }
+    }
+  }, 60_000)
+  deviceWatchdog.unref?.()
+}
+
 async function createSession(row, { pairing, adminJid }) {
+  startDeviceWatchdog()
   const phone = row.phone
   await stopSession(phone) // never two sockets for one number
   const auth = await useDeviceAuthState(phone)
