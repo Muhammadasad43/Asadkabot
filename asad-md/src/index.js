@@ -281,6 +281,12 @@ let connState = 'connecting'; // 'connecting' | 'open' | 'closed'
 let stateSince = Date.now();
 let pingFails = 0;
 let lastReconnectAt = 0;
+// "Half-dead" socket: pings and sending (news) still work, but WhatsApp has stopped delivering incoming messages, so
+// commands get no reply and nothing is recorded. Any incoming event counts as proof that receiving works; if nothing
+// arrives for a while the connection is refreshed (a new stream also makes WhatsApp resend what was missed).
+const QUIET_MIN = Number(process.env.ASADMD_QUIET_RECONNECT_MIN ?? 30);
+let lastInboundAt = Date.now();
+let lastQuietRefresh = 0;
 const setConnState = (st) => {
   connState = st;
   stateSince = Date.now();
@@ -304,6 +310,13 @@ function startWatchdog() {
     if (!s) return;
     try {
       if (connState === 'open') {
+        const idleMs = Date.now() - Math.max(lastInboundAt, stateSince);
+        if (QUIET_MIN > 0 && idleMs > QUIET_MIN * 60_000 && Date.now() - lastQuietRefresh > QUIET_MIN * 60_000) {
+          lastQuietRefresh = Date.now();
+          console.log(`[watchdog] nothing received for ${Math.round(idleMs / 60000)} min — refreshing the connection so incoming messages keep arriving`);
+          s.end(new Error('watchdog: no incoming events'));
+          return;
+        }
         try {
           await pingWhatsApp(s);
           pingFails = 0;
@@ -400,6 +413,10 @@ async function start() {
   setConnState('connecting');
 
   sock.ev.on('creds.update', saveCreds);
+  // every incoming WhatsApp event proves the receiving side is alive (used by the watchdog)
+  sock.ev.process((events) => {
+    for (const k of Object.keys(events)) if (k !== 'creds.update' && k !== 'connection.update') { lastInboundAt = Date.now(); break; }
+  });
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
